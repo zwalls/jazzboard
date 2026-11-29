@@ -11,13 +11,13 @@ export const metadata: Metadata = {
     template: "%s · Jazzboard",
   },
   description:
-    "A shared architecture canvas where people and their own AI collaborators diagram and edit together in real time through visual UI or browser-native WebMCP.",
+    "A shared architecture canvas where people and their own AI collaborators diagram and edit together in real time through the visual UI, browser WebMCP, or optional room-scoped remote MCP.",
   openGraph: {
     type: "website",
     siteName: "Jazzboard",
     title: "Jazzboard — Think together, live",
     description:
-      "A private multiplayer architecture canvas where people and their own agents collaborate through browser-native WebMCP.",
+      "A private multiplayer architecture canvas where people and their own agents collaborate through browser WebMCP or optional room-scoped remote MCP.",
     url: "/",
   },
   robots: {

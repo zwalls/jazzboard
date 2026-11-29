@@ -76,6 +76,39 @@ describe("agent-readable content", () => {
     }
   });
 
+  it("documents both connection paths without treating the documentation host as the MCP endpoint", () => {
+    const docsOrigin = "https://alternate-docs.example";
+    const endpoint = "https://www.jazzboard.xyz/api/mcp";
+    const remoteTools = ["read_canvas", "apply_canvas_edits", "render_canvas_preview"];
+    for (const render of [makeLlmsTxt, makeHomepageMarkdown, makeAgentGuideMarkdown, makeAgentsMarkdown, makeSkillMarkdown]) {
+      const text = render(docsOrigin);
+      expect(text).toContain(endpoint);
+      expect(text).not.toContain(`${docsOrigin}/api/mcp`);
+      expect(text).toMatch(/on enabled deployments/i);
+      expect(text).toMatch(/join[^\n]*Share board[^\n]*Manage MCP connections/i);
+      expect(text).toContain("30-day");
+      expect(text).toMatch(/revoca(?:ble|tion)/i);
+      expect(text).toMatch(/view[^\n]*edit/i);
+      expect(text).toMatch(/Streamable HTTP/);
+      expect(text).toMatch(/bearer/i);
+      expect(text).toMatch(/exact room ID/);
+      expect(text).toMatch(/No (?:Jazzboard account or OAuth|OAuth or account)/);
+      expect(text).toContain("Browser WebMCP");
+      for (const tool of remoteTools) expect(text).toContain(`\`${tool}\``);
+    }
+    for (const render of [makeHomepageMarkdown, makeAgentGuideMarkdown, makeAgentsMarkdown, makeSkillMarkdown]) {
+      const section = render(docsOrigin).split("## Remote MCP\n")[1]?.split("\n## ")[0] ?? "";
+      expect(section).toContain("private credential settings");
+      expect(section).toContain("from the same guest session");
+      expect(section).toContain("exact object IDs with their current revisions");
+      expect(section).toContain("one group ID with the current room revision");
+      expect(section).toContain("`image/png`");
+      expect(section).toContain("When remote MCP is disabled");
+      expect([...section.matchAll(/^- `([^`]+)`/gm)].map(([, tool]) => tool)).toEqual(remoteTools);
+    }
+    expect(makeWebMcpMarkdown(docsOrigin)).toContain(`[Remote MCP](${docsOrigin}/agent-guide.md#remote-mcp)`);
+  });
+
   it("keeps its public tool inventory synchronized with the executable tool sets", () => {
     expect(LANDING_TOOL_NAMES).toEqual(JAZZBOARD_LANDING_WEBMCP_TOOL_NAMES);
     expect(ROOM_PARTICIPANT_TOOL_NAMES).toEqual(
@@ -264,7 +297,7 @@ describe("agent-readable content", () => {
   });
 
   it("documents authoritative connector routing and visual verification", () => {
-    expect(AGENT_DOC_VERSION).toBe("1.44.0");
+    expect(AGENT_DOC_VERSION).toBe("1.45.0");
 
     const guide = makeAgentGuideMarkdown();
     const reference = makeWebMcpMarkdown();

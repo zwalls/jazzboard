@@ -74,7 +74,7 @@ Run `npm test -- src/lib/server/remote-mcp-route.test.ts src/lib/canvas/targeted
 
 ## Agent discovery and reusable guidance
 
-Jazzboard advertises its WebMCP-first operating contract on first contact, before React hydrates. The root HTML links `/llms.txt` with `rel="describedby"` and `/agent-guide.md` with `rel="help"`; the root HTTP `Link` header advertises `/llms.txt` and the `/index.md` Markdown alternate. The homepage returns that Markdown representation for an explicit `Accept: text/markdown` request. A Next.js client-instrumentation singleton registers all five landing lifecycle tools before hydration and keeps one registry through the landing page lifetime. Room tools still wait for signed-session authorization and current role resolution; an already-issued, still-valid legacy snapshot page registers its local frozen-artifact tools after loading. Hosts should listen for or recheck the registry after navigation rather than assuming an initial empty list is final. The live page's registry remains authoritative.
+Jazzboard advertises browser WebMCP and room-scoped remote MCP guidance on first contact, before React hydrates. The root HTML links `/llms.txt` with `rel="describedby"` and `/agent-guide.md` with `rel="help"`; the root HTTP `Link` header advertises `/llms.txt` and the `/index.md` Markdown alternate. The homepage returns that Markdown representation for an explicit `Accept: text/markdown` request. A Next.js client-instrumentation singleton registers all five landing lifecycle tools before hydration and keeps one registry through the landing page lifetime. Room tools still wait for signed-session authorization and current role resolution; an already-issued, still-valid legacy snapshot page registers its local frozen-artifact tools after loading. Hosts should listen for or recheck the registry after navigation rather than assuming an initial empty list is final. The live page's registry remains authoritative.
 
 Chrome currently ships WebMCP through an origin trial. Set `WEBMCP_ORIGIN_TRIAL_TOKEN` to the token enrolled for the exact deployed origin; Jazzboard conditionally emits it only on document routes and never commits or invents a token. Unsupported browsers retain the complete visual workflow.
 
@@ -90,7 +90,7 @@ Public resources are:
 - `/.well-known/agent-skills/index.json`: emerging-draft remote-discovery compatibility with a SHA-256 digest of the exact skill bytes.
 - `/robots.txt`, `/sitemap.xml`, and `/sitemap.md`: public discovery indexes that exclude private rooms and APIs.
 
-`llms.txt` is a useful emerging convention, not a formal W3C/IETF standard. Agent Skills defines the `SKILL.md` format, while remote well-known discovery is still a separate draft. Jazzboard labels those boundaries truthfully and does not publish a fake A2A card, remote MCP card, or public catalog of its cookie-authorized internal APIs.
+`llms.txt` is a useful emerging convention, not a formal W3C/IETF standard. Agent Skills defines the `SKILL.md` format, while remote well-known discovery is still a separate draft. The agent guide documents the production remote MCP endpoint and its room-key setup. The skill discovery index advertises the reusable guidance and its digest.
 
 ### AI-native diagrams
 
