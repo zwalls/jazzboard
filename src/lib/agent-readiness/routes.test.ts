@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto";
 
 import { NextRequest } from "next/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { GET as getAgents, HEAD as headAgents } from "@/app/AGENTS.md/route";
 import { GET as getAgentGuide } from "@/app/agent-guide.md/route";
@@ -16,7 +16,7 @@ import sitemap from "@/app/sitemap";
 import { GET as getSitemapMarkdown } from "@/app/sitemap.md/route";
 import { GET as getSkill } from "@/app/skills/jazzboard-webmcp/SKILL.md/route";
 import { GET as getWebMcp } from "@/app/webmcp.md/route";
-import { JAZZBOARD_SKILL_DESCRIPTION, makeSkillMarkdown } from "@/lib/agent-readiness/content";
+import { JAZZBOARD_ORIGIN, JAZZBOARD_SKILL_DESCRIPTION } from "@/lib/agent-readiness/content";
 import { proxy } from "@/proxy";
 
 describe("agent discovery routes", () => {
@@ -58,9 +58,9 @@ describe("agent discovery routes", () => {
   it("publishes a draft skill-discovery manifest with an exact content digest", async () => {
     const response = getSkillIndex();
     const body = await response.json();
-    const expectedDigest = createHash("sha256")
-      .update(makeSkillMarkdown(), "utf8")
-      .digest("hex");
+    const downloadedSkill = await getSkill().text();
+    const expectedDigest = createHash("sha256").update(downloadedSkill, "utf8").digest("hex");
+    expect(downloadedSkill).toContain("https://www.jazzboard.xyz/api/mcp");
 
     expect(response.headers.get("content-type")).toBe("application/json; charset=utf-8");
     expect(body.$schema).toBe("https://schemas.agentskills.io/discovery/0.2.0/schema.json");
@@ -69,9 +69,26 @@ describe("agent discovery routes", () => {
         name: "jazzboard-webmcp",
         type: "skill-md",
         description: JAZZBOARD_SKILL_DESCRIPTION,
+        url: `${JAZZBOARD_ORIGIN}/skills/jazzboard-webmcp/SKILL.md`,
         digest: `sha256:${expectedDigest}`,
       }),
     ]);
+    expect(body.skills[0].description).toContain("remote MCP");
+  });
+
+  it("keeps production MCP guidance discoverable when the local deployment flag is disabled", async () => {
+    vi.stubEnv("JAZZBOARD_REMOTE_MCP_ENABLED", "0");
+    try {
+      for (const get of [getLlms, getIndex, getAgentGuide, getAgents, getSkill]) {
+        const text = await get().text();
+        expect(text).toContain("https://www.jazzboard.xyz/api/mcp");
+        expect(text).toMatch(/on enabled deployments/i);
+        expect(text).not.toMatch(/remote MCP is enabled (?:on|for) this deployment/i);
+      }
+      expect(await getSitemapMarkdown().text()).toContain("/agent-guide.md#remote-mcp");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("keeps private room, snapshot, and API paths out of crawler discovery", () => {
