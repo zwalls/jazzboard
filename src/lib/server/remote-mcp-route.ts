@@ -1,4 +1,9 @@
-import { isInitializeRequest, isJSONRPCRequest, isJSONRPCResultResponse } from "@modelcontextprotocol/server";
+import {
+  classifyInboundRequest,
+  isInitializeRequest,
+  isJSONRPCRequest,
+  isJSONRPCResultResponse,
+} from "@modelcontextprotocol/server";
 import { createMcpHandler } from "mcp-handler";
 
 import { errorResponse, json, readJsonBody } from "@/lib/server/http";
@@ -20,7 +25,24 @@ function makeRemoteMcpRoute() {
 
 let route: ReturnType<typeof makeRemoteMcpRoute> | undefined;
 
-async function initialized(response: Response, id: string | number) {
+function presenceRpcId(request: Request, body: unknown) {
+  if (!isJSONRPCRequest(body)) return;
+  if (isInitializeRequest(body)) return body.id;
+  if (body.method !== "server/discover" && body.method !== "tools/list") return;
+
+  // The modern protocol can start with discovery or a tool list. Leave the
+  // transport's protocol and header validation in charge of accepting it.
+  const classification = classifyInboundRequest({
+    httpMethod: request.method,
+    protocolVersionHeader: request.headers.get("mcp-protocol-version") ?? undefined,
+    mcpMethodHeader: request.headers.get("mcp-method") ?? undefined,
+    mcpNameHeader: request.headers.get("mcp-name") ?? undefined,
+    body,
+  });
+  if (classification.kind === "modern") return body.id;
+}
+
+async function rpcSucceeded(response: Response, id: string | number) {
   if (!response.ok) return false;
   const body = await response.clone().text();
   const messages = response.headers.get("content-type")?.startsWith("text/event-stream")
@@ -52,13 +74,13 @@ export async function handleRemoteMcp(request: Request): Promise<Response> {
     }
 
     let bounded = request;
-    let initializeId: string | number | undefined;
+    let presenceId: string | number | undefined;
     if (request.method === "POST") {
       if (!/^application\/json(?:\s*;|\s*$)/i.test(request.headers.get("content-type") ?? "")) {
         return json({ error: "Expected application/json." }, { status: 415 });
       }
       const parsed = await readJsonBody(request, { maximumBytes: 256 * 1024 });
-      if (isJSONRPCRequest(parsed) && isInitializeRequest(parsed)) initializeId = parsed.id;
+      presenceId = presenceRpcId(request, parsed);
       const headers = new Headers(request.headers);
       headers.delete("content-length");
       bounded = new Request(request.url, {
@@ -67,14 +89,14 @@ export async function handleRemoteMcp(request: Request): Promise<Response> {
     }
     const response = await current.handler(Object.assign(bounded, { auth }));
     const roomId = auth.extra?.roomId;
-    if (initializeId !== undefined && typeof roomId === "string") {
+    if (presenceId !== undefined && typeof roomId === "string") {
       try {
-        if (await initialized(response, initializeId)) {
+        if (await rpcSucceeded(response, presenceId)) {
           await readRemoteMcpRoom(auth, roomId);
           await noteRemoteMcpPresence(current.config.resource, roomId, auth);
         }
       } catch {
-        // Presence is optional. The MCP transport still owns its handshake response.
+        // Presence is optional. The MCP transport still owns its response.
       }
     }
     const headers = new Headers(response.headers);

@@ -33,6 +33,7 @@ const nativeEdit = {
   operation: "move",
   patch: { x: 31 },
 };
+const modernProtocolVersion = "2026-07-28";
 
 function content(result: CallToolResult) {
   const block = result.content?.find((block) => block.type === "text");
@@ -102,12 +103,16 @@ describe("remote Jazzboard MCP over Streamable HTTP", () => {
     return fetch(`${base}/api/rooms/${id}/mcp-presence`, { headers: cookie ? { Cookie: cookie } : {} });
   }
 
-  async function connect(accessToken: string): Promise<Client> {
-    const client = new Client({ name: "jazzboard-test", version: "1.0.0" });
+  async function connect(
+    accessToken: string,
+    mode: "legacy" | { pin: string } = "legacy",
+    options?: Parameters<Client["connect"]>[1],
+  ): Promise<Client> {
+    const client = new Client({ name: "jazzboard-test", version: "1.0.0" }, { versionNegotiation: { mode } });
     clients.push(client);
     await client.connect(new StreamableHTTPClientTransport(new URL(endpoint), {
       requestInit: { headers: { Authorization: `Bearer ${accessToken}` } },
-    }));
+    }), options);
     return client;
   }
 
@@ -357,6 +362,84 @@ describe("remote Jazzboard MCP over Streamable HTTP", () => {
       await noteRemoteMcpPresence(resource, previewRoomId, inFlight);
       expect(await getAgents()).toEqual([]);
       await expect(read(spectatorAgent, previewRoomId)).rejects.toThrow();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it.each(["discover", "list-first"])("tracks a modern view client when its first request is %s", async (lane) => {
+    const mode = { pin: modernProtocolVersion };
+    const store = getRoomStore();
+    const room = await store.createRoom({ participantId: owner, displayName: "Owner", title: "Modern presence" });
+    await store.joinRoom({ code: room.code, participantId: visitor, displayName: "Visitor", role: "spectator" });
+    const credential = await issue(room.id, visitorCookie, "read", "Private modern automation");
+    const getAgents = async () => {
+      const response = await presence(room.id, ownerCookie);
+      expect(response.status).toBe(200);
+      return (await response.json()).agents;
+    };
+    const previousMembers = (await store.getRoom(room.id))!.participants;
+    const seed = lane === "list-first" ? (await connect(removedPreviewToken, mode)).getDiscoverResult() : undefined;
+    expect((await (await presence(previewRoomId, ownerCookie)).json()).agents).toEqual([]);
+
+    const list = (token: string | undefined, method = "tools/list", cursor?: unknown) => request({
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      Accept: "application/json, text/event-stream",
+      "Mcp-Method": method,
+      "MCP-Protocol-Version": modernProtocolVersion,
+    }, JSON.stringify({
+      jsonrpc: "2.0", id: "list-presence", method: "tools/list", params: {
+        _meta: {
+          "io.modelcontextprotocol/protocolVersion": modernProtocolVersion,
+          "io.modelcontextprotocol/clientCapabilities": {},
+        }, cursor,
+      },
+    }));
+    expect((await list(undefined)).status).toBe(401);
+    const mismatched = await list(credential.token, "server/discover");
+    expect(mismatched.status).toBe(400);
+    expect(await mismatched.json()).toHaveProperty("error");
+    expect(await getAgents()).toEqual([]);
+    if (lane === "list-first") expect(seed).toBeDefined();
+
+    const now = Date.now.bind(Date);
+    let elapsed = 0;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + elapsed);
+    try {
+      const client = await connect(credential.token, mode, seed ? { prior: { kind: "modern", discover: seed } } : undefined);
+      expect(client.getNegotiatedProtocolVersion()).toBe(modernProtocolVersion);
+      if (lane === "discover") {
+        expect(await getAgents()).toEqual([{ participantId: visitor, remainingMs: expect.any(Number) }]);
+        elapsed = 20_000;
+      } else {
+        expect(await getAgents()).toEqual([]);
+      }
+      expect((await client.listTools()).tools).toHaveLength(3);
+      expect(await getAgents()).toEqual([{ participantId: visitor, remainingMs: expect.any(Number) }]);
+      expect((await getAgents())[0].remainingMs).toBeGreaterThan(25_000);
+      expect((await store.getRoom(room.id))?.participants).toEqual(previousMembers);
+
+      elapsed += 20_000;
+      const invalidParams = await list(credential.token, "tools/list", 42);
+      expect(await invalidParams.json()).toHaveProperty("error");
+      expect((await getAgents())[0].remainingMs).toBeLessThanOrEqual(10_000);
+      elapsed += 11_000;
+      expect(await getAgents()).toEqual([]);
+      expect((await list(credential.token)).status).toBe(200);
+      expect(await getAgents()).toHaveLength(1);
+      expect((await manage(room.id, visitorCookie, { action: "revoke", id: credential.id })).status).toBe(200);
+      expect((await list(credential.token)).status).toBe(401);
+      expect(await getAgents()).toEqual([]);
+
+      const expiring = await issue(room.id, visitorCookie, "read");
+      elapsed += 30 * 24 * 60 * 60 * 1_000 - 5_000;
+      expect((await list(expiring.token)).status).toBe(200);
+      const nearExpiry = await getAgents();
+      expect(nearExpiry).toHaveLength(1);
+      expect(nearExpiry[0].remainingMs).toBeLessThanOrEqual(5_000);
+      elapsed += 6_000;
+      expect((await list(expiring.token)).status).toBe(401);
+      expect(await getAgents()).toEqual([]);
     } finally {
       clock.mockRestore();
     }
