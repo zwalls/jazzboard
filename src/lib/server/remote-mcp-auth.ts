@@ -13,6 +13,8 @@ const DAY_SECONDS = 24 * 60 * 60;
 const GRANT_LIFETIME_SECONDS = 30 * DAY_SECONDS;
 const MAX_GRANTS_PER_ROOM = 128;
 const MAX_GRANTS_PER_PARTICIPANT = 12;
+const PRESENCE_LIFETIME_MS = 30_000;
+const PRESENCE_REFRESH_MS = 2_000;
 const uuidPattern = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
 const uuid = new RegExp(`^${uuidPattern}$`);
 const tokenPattern = new RegExp(String.raw`^Bearer (jb_mcp_v1\.(room_${uuidPattern})\.(${uuidPattern})\.[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{43})$`, "i");
@@ -30,6 +32,7 @@ type Grant = {
   access: RemoteGrantAccess;
   expiresAt: number;
   digest: string;
+  lastActiveAt?: number;
 };
 
 declare global {
@@ -77,6 +80,17 @@ end
 return 0
 `;
 
+const TOUCH_PRESENCE_SCRIPT = `
+local raw = redis.call('HGET', KEYS[1], ARGV[1])
+if not raw then return 0 end
+local grant = cjson.decode(raw)
+local now = tonumber(ARGV[2])
+if grant.expiresAt <= now or (grant.lastActiveAt or 0) > now - tonumber(ARGV[3]) then return 0 end
+grant.lastActiveAt = now
+redis.call('HSET', KEYS[1], ARGV[1], cjson.encode(grant))
+return 1
+`;
+
 function publicGrant({ id, label, access, expiresAt }: Grant) {
   return { id, label, access, expiresAt };
 }
@@ -120,6 +134,46 @@ export async function revokeRemoteMcpGrant(resource: URL, roomId: string, partic
   return !!(room && room.get(id)?.participantId === participantId && room.delete(id));
 }
 
+// Only call after bearer authentication and a current room membership check.
+export async function noteRemoteMcpPresence(resource: URL, roomId: string, auth: AuthInfo | undefined) {
+  if (!auth || auth.extra?.roomId !== roomId) return;
+  const now = Date.now();
+  const lastActiveAt = auth.extra.lastActiveAt;
+  if (typeof lastActiveAt === "number" && lastActiveAt > now - PRESENCE_REFRESH_MS) return;
+  try {
+    const key = grantKey(resource, roomId);
+    const redis = getRedisForRealtime();
+    if (redis) {
+      await redis.eval(TOUCH_PRESENCE_SCRIPT, 1, key, auth.clientId, now, PRESENCE_REFRESH_MS);
+    } else {
+      const grant = globalThis.__jazzboardLocalMcpGrants?.get(key)?.get(auth.clientId);
+      if (grant && grant.expiresAt > now && (grant.lastActiveAt ?? 0) <= now - PRESENCE_REFRESH_MS) {
+        grant.lastActiveAt = now;
+      }
+    }
+  } catch {
+    // Optional awareness must not change a successful MCP response.
+  }
+}
+
+export async function listRemoteMcpPresence(resource: URL, roomId: string) {
+  const key = grantKey(resource, roomId);
+  const redis = getRedisForRealtime();
+  const grants: Iterable<Grant> = redis
+    ? (await redis.hvals(key)).map((value) => JSON.parse(value) as Grant)
+    : globalThis.__jazzboardLocalMcpGrants?.get(key)?.values() ?? [];
+  const remainingByParticipant = new Map<string, number>();
+  const now = Date.now();
+  for (const grant of grants) {
+    if (grant.lastActiveAt === undefined) continue;
+    const remainingMs = Math.min(grant.lastActiveAt + PRESENCE_LIFETIME_MS, grant.expiresAt) - now;
+    if (remainingMs > (remainingByParticipant.get(grant.participantId) ?? 0)) {
+      remainingByParticipant.set(grant.participantId, remainingMs);
+    }
+  }
+  return Array.from(remainingByParticipant, ([participantId, remainingMs]) => ({ participantId, remainingMs }));
+}
+
 function signCapability(resource: URL, payload: string) {
   return deriveSessionSecretValue("remote-mcp-bearer", JSON.stringify([resource.href, payload]));
 }
@@ -146,7 +200,7 @@ export async function authenticateRemoteMcp(request: Request, resource: URL): Pr
     clientId: grant.id,
     scopes: grant.access === "write" ? [MCP_READ_SCOPE, MCP_WRITE_SCOPE] : [MCP_READ_SCOPE],
     expiresAt: Math.floor(grant.expiresAt / 1000),
-    extra: { roomId: grant.roomId, participantId: grant.participantId },
+    extra: { roomId: grant.roomId, participantId: grant.participantId, lastActiveAt: grant.lastActiveAt },
   };
 }
 

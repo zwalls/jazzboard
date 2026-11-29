@@ -297,7 +297,7 @@ export type AgentEditProposalStatus = "pending" | "applied" | "rejected";
 
 export type AgentEditProposalRequest =
   | { kind: "canvas_command"; command: CanvasCommand }
-  | { kind: "semantic_transaction"; transaction: SemanticTransaction }
+  | { kind: "semantic_transaction"; transaction: SemanticTransaction; remoteMcp?: true }
   | { kind: "layout"; layout: LayoutCommand }
   | { kind: "activity_revert"; revert: RevertActivityRequest };
 

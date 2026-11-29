@@ -90,6 +90,8 @@ const REMOTE_MCP_SECTION = [
   "",
   REMOTE_MCP_KEY,
   "",
+  "Room members can see the guest’s remote agent avatar in People for about 30 seconds after a successful handshake or canvas tool call. A later tool call restores presence after idle time. Keys and their private labels are never shown to other members.",
+  "",
   "The remote inventory has three tools. Client support for custom bearer headers and image content varies.",
   "",
   "- `read_canvas` reads the authorized room, its current revision, and bounded pages of objects and revisions. Set `includeGeometry` when native geometry is needed.",

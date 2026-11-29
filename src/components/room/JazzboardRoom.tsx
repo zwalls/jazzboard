@@ -66,6 +66,7 @@ import { CanvasSurface, type CanvasSurfaceHandle } from "./CanvasSurface";
 import type { BoardMenuActions } from "./canvas-surface-types";
 import { ActivityTimeline, type ActivityActorFilter } from "./ActivityTimeline";
 import { AgentAvatar, isAgentActivityWorking } from "./AgentAvatar";
+import { RemoteMcpPresence } from "./RemoteMcpPresence";
 import { AskAgentPanel } from "./AskAgentPanel";
 import { DurabilityPanel, type DurabilityPanelMode } from "./DurabilityPanel";
 import { ReviewPanel } from "./ReviewPanel";
@@ -909,7 +910,9 @@ export function JazzboardRoom({ roomId, remoteMcpEnabled = false }: { roomId: st
                   </span>
                 ) : null}
               </button>
-              {presenceOpen ? <PresencePopover now={now} room={room} selfId={participantId} /> : null}
+              {presenceOpen ? (
+                <PresencePopover now={now} room={room} selfId={participantId} remoteMcpEnabled={remoteMcpEnabled} />
+              ) : null}
             </div>
           </div>
           <span className={styles.controlDivider} aria-hidden="true" />
@@ -1022,7 +1025,7 @@ export function JazzboardRoom({ roomId, remoteMcpEnabled = false }: { roomId: st
             followSummary={followedParticipant
               ? `Following ${followedParticipant.displayName}’s ${effectiveFollowTarget?.kind}`
               : "Choose a person's cursor or agent"}
-            peopleContent={<PresencePopover now={now} room={room} selfId={participantId} />}
+            peopleContent={<PresencePopover now={now} room={room} selfId={participantId} remoteMcpEnabled={remoteMcpEnabled} />}
             peopleLabel={peopleLabel}
             participantCount={participantCount}
             spotlightLabel={spotlightButtonLabel}
@@ -1888,7 +1891,12 @@ function MembershipIds({ label, ids }: { label: string; ids: string[] }) {
   );
 }
 
-function PresencePopover({ now, room, selfId }: { now: number; room: RoomState; selfId: string }) {
+function PresencePopover({ now, room, selfId, remoteMcpEnabled }: {
+  now: number;
+  room: RoomState;
+  selfId: string;
+  remoteMcpEnabled: boolean;
+}) {
   return (
     <div className={`${styles.popover} ${styles.presencePopover}`}>
       <div className={styles.panelHeading}>
@@ -1918,6 +1926,7 @@ function PresencePopover({ now, room, selfId }: { now: number; room: RoomState; 
           </div>
         );
       })}
+      {remoteMcpEnabled ? <RemoteMcpPresence key={room.id} room={room} /> : null}
     </div>
   );
 }

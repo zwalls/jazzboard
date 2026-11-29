@@ -7,11 +7,12 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { POST, GET, DELETE } from "@/app/api/mcp/route";
 import { GET as listConnections, POST as manageConnections } from "@/app/api/rooms/[roomId]/mcp-connections/route";
+import { GET as listPresence } from "@/app/api/rooms/[roomId]/mcp-presence/route";
 import { createCanvasObjectSchema } from "@/lib/domain/schemas";
-import { createRemoteMcpGrant } from "./remote-mcp-auth";
+import { authenticateRemoteMcp, createRemoteMcpGrant, noteRemoteMcpPresence } from "./remote-mcp-auth";
 import { getOrCreateGuestSession } from "./session";
 import { getRoomStore } from "./room-store";
-import { runCanvasCommand, runLeaseAction, setAgentEditPolicy } from "./room-service";
+import { reviewAgentEditProposal, runCanvasCommand, runLeaseAction, setAgentEditPolicy } from "./room-service";
 
 const nativePath = {
   type: "create",
@@ -63,6 +64,7 @@ describe("remote Jazzboard MCP over Streamable HTTP", () => {
   let previewRoomId: string;
   let owner: string;
   let peer: string;
+  let visitor: string;
   let ownerCookie: string;
   let peerCookie: string;
   let visitorCookie: string;
@@ -94,6 +96,10 @@ describe("remote Jazzboard MCP over Streamable HTTP", () => {
     expect(response.status).toBe(201);
     expect(response.headers.get("cache-control")).toBe("no-store");
     return (await response.json()).connection as { token: string; id: string };
+  }
+
+  function presence(id: string, cookie?: string) {
+    return fetch(`${base}/api/rooms/${id}/mcp-presence`, { headers: cookie ? { Cookie: cookie } : {} });
   }
 
   async function connect(accessToken: string): Promise<Client> {
@@ -138,7 +144,7 @@ describe("remote Jazzboard MCP over Streamable HTTP", () => {
     peerCookie = peerSession.cookie;
     visitorCookie = visitorSession.cookie;
     outsiderCookie = outsiderSession.cookie;
-    const visitor = visitorSession.participantId;
+    visitor = visitorSession.participantId;
     const store = getRoomStore();
     const room = await store.createRoom({ participantId: owner, displayName: "Owner", title: "MCP test room" });
     roomId = room.id;
@@ -168,9 +174,12 @@ describe("remote Jazzboard MCP over Streamable HTTP", () => {
           body: chunks.length ? Buffer.concat(chunks) : undefined,
         });
         const management = new URL(request.url).pathname.match(/^\/api\/rooms\/([^/]+)\/mcp-connections$/);
+        const awareness = new URL(request.url).pathname.match(/^\/api\/rooms\/([^/]+)\/mcp-presence$/);
         const response = management
           ? await (method === "POST" ? manageConnections : listConnections)(request, { params: Promise.resolve({ roomId: management[1] }) })
-          : await (method === "POST" ? POST : method === "DELETE" ? DELETE : GET)(request);
+          : awareness
+            ? await listPresence(request, { params: Promise.resolve({ roomId: awareness[1] }) })
+            : await (method === "POST" ? POST : method === "DELETE" ? DELETE : GET)(request);
         outgoing.writeHead(response.status, Object.fromEntries(response.headers));
         if (response.body) {
           const reader = response.body.getReader();
@@ -189,6 +198,7 @@ describe("remote Jazzboard MCP over Streamable HTTP", () => {
     endpoint = `${base}/api/mcp`;
     expect((await request()).status).toBe(404);
     expect((await manage(roomId, ownerCookie)).status).toBe(404);
+    expect((await presence(roomId, ownerCookie)).status).toBe(404);
     vi.stubEnv("JAZZBOARD_REMOTE_MCP_ENABLED", "1");
     vi.stubEnv("JAZZBOARD_REMOTE_MCP_RESOURCE", endpoint);
     writerToken = (await issue(roomId, ownerCookie, "write")).token;
@@ -285,6 +295,73 @@ describe("remote Jazzboard MCP over Streamable HTTP", () => {
     expect(await response.text()).toContain(`"protocolVersion":"${protocolVersion}"`);
   });
 
+  it("publishes read-only handshakes and real activity only to the room, aging out or revoking without cursor changes", async () => {
+    const before = (await getRoomStore().getRoom(previewRoomId))!;
+    const getAgents = async () => {
+      const response = await presence(previewRoomId, ownerCookie);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      return (await response.json()).agents;
+    };
+    expect((await presence(previewRoomId)).status).toBe(401);
+    expect((await presence(previewRoomId, outsiderCookie)).status).toBe(403);
+    const credential = await issue(previewRoomId, visitorCookie, "read", "Private automation label");
+    const resource = new URL(endpoint);
+    const headers = { Authorization: `Bearer ${credential.token}`, Accept: "application/json, text/event-stream" };
+    await request(headers, JSON.stringify({ jsonrpc: "2.0", id: 7, method: "initialize", params: {} }));
+    await connect(removedPreviewToken);
+    expect(await getAgents()).toEqual([]);
+
+    const currentTime = Date.now.bind(Date);
+    let offset = 0;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => currentTime() + offset);
+    try {
+      const spectatorAgent = await connect(credential.token);
+      const initial = await getAgents();
+      expect(initial).toEqual([{ participantId: visitor, remainingMs: expect.any(Number) }]);
+      expect(initial[0].remainingMs).toBeGreaterThan(25_000);
+
+      offset = 20_000;
+      expect((await read(spectatorAgent, otherRoomId)).isError).toBe(true);
+      expect((await getAgents())[0].remainingMs).toBeLessThanOrEqual(10_000);
+      expect(content(await read(spectatorAgent, previewRoomId))).toMatchObject({ roomRevision: before.roomRevision });
+      expect((await getAgents())[0].remainingMs).toBeGreaterThan(25_000);
+
+      offset = 40_000;
+      const rendered = await spectatorAgent.callTool({
+        name: "render_canvas_preview",
+        arguments: {
+          roomId: previewRoomId,
+          scope: { kind: "objects", targets: [{ objectId: nativePath.object.id, expectedRevision: 1 }] },
+        },
+      });
+      expect(rendered.content?.some((block) => block.type === "image")).toBe(true);
+      expect((await getAgents())[0].remainingMs).toBeGreaterThan(25_000);
+      const after = (await getRoomStore().getRoom(previewRoomId))!;
+      expect(after.roomRevision).toBe(before.roomRevision);
+      expect(after.participants[visitor]).toMatchObject({
+        agentActive: false,
+        agent: before.participants[visitor].agent,
+        human: before.participants[visitor].human,
+      });
+
+      offset = 71_000;
+      expect(await getAgents()).toEqual([]);
+      expect(content(await read(spectatorAgent, previewRoomId))).toMatchObject({ roomId: previewRoomId });
+      expect(await getAgents()).toHaveLength(1);
+      offset = 74_000;
+      const inFlight = await authenticateRemoteMcp(new Request(endpoint, { headers }), resource);
+      expect(inFlight).toBeDefined();
+      expect((await manage(previewRoomId, visitorCookie, { action: "revoke", id: credential.id })).status).toBe(200);
+      // A request authenticated before revocation cannot recreate its grant or presence.
+      await noteRemoteMcpPresence(resource, previewRoomId, inFlight);
+      expect(await getAgents()).toEqual([]);
+      await expect(read(spectatorAgent, previewRoomId)).rejects.toThrow();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("requires a matching room grant, connection permission, membership and mutation role on each call", async () => {
     const writer = await connect(writerToken);
     const scopeReader = await connect(readerToken);
@@ -330,6 +407,9 @@ describe("remote Jazzboard MCP over Streamable HTTP", () => {
     const idempotencyKey = randomUUID();
     const created = content(await apply(writer, revision, [nativePath], idempotencyKey));
     expect(created).toMatchObject({ outcome: "applied", roomRevision: revision + 1, changedObjectIds: [nativePath.object.id] });
+    expect((await getRoomStore().getRoom(roomId))?.participants[owner]).toMatchObject({
+      agentActive: false, agent: { cursor: null, activity: null },
+    });
     expect(content(await apply(writer, revision, [nativePath], idempotencyKey))).toEqual({
       outcome: "already_committed", committedRoomRevision: revision + 1, readCanvasBeforeContinuing: true,
     });
@@ -361,8 +441,17 @@ describe("remote Jazzboard MCP over Streamable HTTP", () => {
     await setAgentEditPolicy({ roomId, participantId: owner, actorKind: "human", policy: "review" });
     const reviewRevision = content(await read(writer)).roomRevision;
     const secondPath = { ...nativePath, object: { ...nativePath.object, id: "review-path" } };
-    expect(content(await apply(writer, reviewRevision, [secondPath]))).toMatchObject({ outcome: "proposed", proposalId: expect.any(String) });
+    const proposed = content(await apply(writer, reviewRevision, [secondPath]));
+    expect(proposed).toMatchObject({ outcome: "proposed", proposalId: expect.any(String) });
     expect(content(await read(writer)).objects.map(({ id }: { id: string }) => id)).toEqual([nativePath.object.id]);
+    const reviewed = await reviewAgentEditProposal({
+      roomId, participantId: owner, actorKind: "human",
+      proposalId: proposed.proposalId, expectedProposalRevision: 1, action: "approve",
+    });
+    expect(reviewed.outcome).toBe("applied");
+    expect(reviewed.room.participants[owner]).toMatchObject({
+      agentActive: false, agent: { cursor: null, activity: null },
+    });
   });
 
   it("returns private image bounds without its source or asset metadata", async () => {

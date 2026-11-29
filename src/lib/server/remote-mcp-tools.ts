@@ -14,6 +14,7 @@ import type { CanvasObject } from "@/lib/domain/types";
 import { runMutationRequest } from "@/lib/server/http";
 import { sha256 } from "@/lib/server/idempotency";
 import {
+  noteRemoteMcpPresence,
   remoteRoomIdSchema,
   requireRemoteMcpGrant,
 } from "@/lib/server/remote-mcp-auth";
@@ -136,6 +137,7 @@ export function registerRemoteMcpTools(server: McpServer, config: RemoteMcpConfi
         bytes += size;
       }
       const next = input.offset + objects.length;
+      await noteRemoteMcpPresence(config.resource, input.roomId, context.http?.authInfo);
       return result({
         roomId: room.id,
         roomRevision: room.roomRevision,
@@ -157,6 +159,7 @@ export function registerRemoteMcpTools(server: McpServer, config: RemoteMcpConfi
     try {
       const room = await readRemoteMcpRoom(context.http?.authInfo, roomId);
       const { bytes, metadata } = await renderTargetedCanvasPng(room, preview);
+      await noteRemoteMcpPresence(config.resource, roomId, context.http?.authInfo);
       return {
         content: [
           { type: "image", mimeType: "image/png", data: bytes.toString("base64") },
@@ -220,8 +223,10 @@ export function registerRemoteMcpTools(server: McpServer, config: RemoteMcpConfi
           actorKind: "agent",
           transaction: { commands: input.commands, diagramCommands: [] },
           expectedRoomRevision: input.expectedRoomRevision,
+          remoteMcp: true,
         }),
       });
+      await noteRemoteMcpPresence(config.resource, input.roomId, context.http?.authInfo);
       return result(receipt.outcome === "proposed" ? {
         outcome: receipt.outcome,
         roomRevision: receipt.room.roomRevision,
