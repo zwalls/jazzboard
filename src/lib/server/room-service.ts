@@ -141,15 +141,17 @@ function queueAgentEdit(
   room.reviewProposals = [proposal, ...proposals];
   room.roomRevision += 1;
   room.updatedAt = now;
-  markSemanticAgentActivity(
-    room,
-    participantId,
-    proposal.purpose.objectIds,
-    `${proposal.purpose.label} — awaiting human review`,
-    request.kind === "layout" || (request.kind === "semantic_transaction" && request.transaction.autoLayout)
-      ? "moving"
-      : "creating",
-  );
+  if (request.kind !== "semantic_transaction" || !request.remoteMcp) {
+    markSemanticAgentActivity(
+      room,
+      participantId,
+      proposal.purpose.objectIds,
+      `${proposal.purpose.label} — awaiting human review`,
+      request.kind === "layout" || (request.kind === "semantic_transaction" && request.transaction.autoLayout)
+        ? "moving"
+        : "creating",
+    );
+  }
   return {
     room,
     result: {
@@ -378,6 +380,7 @@ export async function runSemanticTransaction(input: {
   transaction: SemanticTransaction;
   metadata?: ActivityMutationMetadata;
   expectedRoomRevision?: number;
+  remoteMcp?: true;
 }): Promise<CanvasMutationOutcome> {
   return getRoomStore().transact<CanvasMutationOutcome>(
     input.roomId,
@@ -401,7 +404,11 @@ export async function runSemanticTransaction(input: {
         return queueAgentEdit(
           room,
           input.participantId,
-          { kind: "semantic_transaction", transaction: input.transaction },
+          {
+            kind: "semantic_transaction",
+            transaction: input.transaction,
+            ...(input.remoteMcp ? { remoteMcp: true } : {}),
+          },
           input.metadata,
         );
       }
@@ -412,8 +419,11 @@ export async function runSemanticTransaction(input: {
         input.participantId,
         input.actorKind,
         input.transaction,
+        undefined,
+        undefined,
+        !input.remoteMcp,
       );
-      if (input.actorKind === "agent") {
+      if (input.actorKind === "agent" && !input.remoteMcp) {
         const operationCount = semanticTransactionOperationCount(input.transaction);
         markSemanticAgentActivity(
           result.room,
@@ -708,6 +718,7 @@ export async function reviewAgentEditProposal(input: {
 
       assertAgentEditProposalTargets(room, proposal);
       const baseline = structuredClone(room);
+      const remoteMcp = proposal.request.kind === "semantic_transaction" && proposal.request.remoteMcp;
       const semanticResult = proposal.request.kind === "canvas_command"
         ? applySemanticTransaction(
             room,
@@ -725,6 +736,7 @@ export async function reviewAgentEditProposal(input: {
               proposal.request.transaction,
               now,
               proposal.author,
+              !remoteMcp,
             )
           : proposal.request.kind === "layout"
             ? applyLayoutCommand(
@@ -744,16 +756,18 @@ export async function reviewAgentEditProposal(input: {
                 now,
                 proposal.author,
               );
-      markSemanticAgentActivity(
-        semanticResult.room,
-        proposal.author.participantId,
-        semanticResult.changedObjectIds,
-        `Applying approved proposal: ${proposal.purpose.label}`,
-        proposal.request.kind === "layout" ||
-          (proposal.request.kind === "semantic_transaction" && proposal.request.transaction.autoLayout)
-          ? "moving"
-          : "creating",
-      );
+      if (!remoteMcp) {
+        markSemanticAgentActivity(
+          semanticResult.room,
+          proposal.author.participantId,
+          semanticResult.changedObjectIds,
+          `Applying approved proposal: ${proposal.purpose.label}`,
+          proposal.request.kind === "layout" ||
+            (proposal.request.kind === "semantic_transaction" && proposal.request.transaction.autoLayout)
+            ? "moving"
+            : "creating",
+        );
+      }
       const descriptor = proposalActivityDescriptor(proposal, semanticResult.changedObjectIds.length);
       const activityRecord = buildRoomActivity({
         before: baseline,

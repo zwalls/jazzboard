@@ -184,6 +184,84 @@ try {
   const token = await createConnection("Editor smoke", "write");
   const readerToken = await createConnection("Reader smoke", "read");
 
+  const page = await studio.newPage();
+  await page.goto(`/room/${room.id}`);
+  const canvas = page.locator("[data-testid='semantic-canvas']");
+  await expect(canvas).toBeVisible();
+  await page.getByRole("button", { name: "Show people in this room" }).click();
+  const remoteAgent = page.getByTestId("remote-mcp-agent");
+  const modernVersion = "2026-07-28";
+  const connectOnlyPresence = {};
+  let priorDiscovery;
+  for (const lane of ["discover", "list-first", "legacy"]) {
+    const label = `Private presence fixture ${lane}`;
+    const presenceToken = await createConnection(label, "read");
+    await expect(remoteAgent).toHaveCount(0);
+    const modern = lane !== "legacy";
+    const presenceClient = new Client({ name: "jazzboard-presence-smoke", version: "1.0.0" }, {
+      versionNegotiation: { mode: modern ? { pin: modernVersion } : "legacy" },
+    });
+    const requests = [];
+    const showAgent = async () => {
+      await expect(remoteAgent.getByText("Local MCP agent’s agent")).toBeVisible({ timeout: 10_000 });
+      await expect(remoteAgent.getByText("Remote MCP")).toBeVisible();
+      await expect(page.getByText(label)).toHaveCount(0);
+      await expect(page.getByTestId(/^agent-cursor-/)).toHaveCount(0);
+    };
+    try {
+      await presenceClient.connect(new StreamableHTTPClientTransport(new URL(endpoint), {
+        requestInit: { headers: { Authorization: `Bearer ${presenceToken}` } },
+        fetch: async (url, init) => {
+          const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+          const response = await fetch(url, init);
+          if (body.method) requests.push({ method: body.method, status: response.status });
+          return response;
+        },
+      }), lane === "list-first" ? { prior: { kind: "modern", discover: priorDiscovery } } : undefined);
+      assert.equal(presenceClient.getProtocolEra(), modern ? "modern" : "legacy");
+      if (modern) assert.equal(presenceClient.getNegotiatedProtocolVersion(), modernVersion);
+      if (lane === "list-first") {
+        assert.deepEqual(requests, []);
+        await expect(remoteAgent).toHaveCount(0);
+      } else {
+        const first = { method: modern ? "server/discover" : "initialize", status: 200 };
+        assert.deepEqual(requests[0], first);
+        console.log(`Presence ${lane}: ${first.method} HTTP ${first.status} before any canvas tool calls`);
+        await showAgent();
+      }
+      if (lane === "discover") priorDiscovery = presenceClient.getDiscoverResult();
+      assert.equal((await presenceClient.listTools()).tools.length, 3);
+      assert.deepEqual(requests.at(-1), { method: "tools/list", status: 200 });
+      if (lane === "list-first") assert.equal(requests.length, 1);
+      await showAgent();
+      connectOnlyPresence[lane] = {
+        protocol: presenceClient.getNegotiatedProtocolVersion(), requests: [...requests],
+      };
+      await page.screenshot({ path: join(resultDir, `remote-agent-presence-${lane}.png`) });
+
+      const readPresence = () => presenceClient.callTool({ name: "read_canvas", arguments: { roomId: room.id } });
+      if (lane === "discover") {
+        const listingFinished = performance.now();
+        await setTimeout(18_000);
+        assert.equal(unpack(await readPresence()).roomId, room.id);
+        const readFinished = performance.now();
+        await setTimeout(Math.max(0, 31_000 - (performance.now() - listingFinished)));
+        await expect(remoteAgent).toBeVisible();
+        await expect(remoteAgent).toHaveCount(0, { timeout: 24_000 });
+        assert(performance.now() - readFinished >= 28_000, "Presence should stay active after the read.");
+        assert.equal(unpack(await readPresence()).roomId, room.id);
+        await showAgent();
+      }
+      await connectionsPage.getByRole("button", { name: `Revoke ${label}` }).click();
+      await expect(connectionsPage.getByText("Connection revoked.")).toBeVisible();
+      await expect(remoteAgent).toHaveCount(0, { timeout: 10_000 });
+      await assert.rejects(readPresence);
+    } finally {
+      await presenceClient.close();
+    }
+  }
+  await page.getByRole("button", { name: "Show people in this room" }).click();
+
   const start = performance.now();
   mcp = new Client({ name: "jazzboard-smoke", version: "1.0.0" });
   let capturedBody;
@@ -210,10 +288,6 @@ try {
     commands, expectedRoomRevision: roomRevision, idempotencyKey: randomUUID(),
   }));
 
-  const page = await studio.newPage();
-  await page.goto(`/room/${room.id}`);
-  const canvas = page.locator("[data-testid='semantic-canvas']");
-  await expect(canvas).toBeVisible();
   const groupId = "mcp-smoke-group";
   const before = await read();
   const create = await apply([{
@@ -415,7 +489,7 @@ try {
   const report = {
     toolNames, setupMs, create, after, preview: groupPreview.metadata, portrait, scopeProof, inspector,
     verifiedConnectionUi: true, verifiedReadOnly: true, verifiedCrossRoomDenial: true, verifiedRevocation: true,
-    verifiedBrowserNudge: true, verifiedReload: true,
+    verifiedBrowserNudge: true, verifiedReload: true, verifiedRemoteAgentPresence: true, connectOnlyPresence,
   };
   console.log(JSON.stringify(report, null, 2));
   if (resultDir !== temp) await writeFile(join(resultDir, "smoke-report.json"), JSON.stringify(report, null, 2));

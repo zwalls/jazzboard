@@ -786,6 +786,7 @@ export function applySemanticTransaction(
   transaction: SemanticTransaction,
   now = Date.now(),
   actorOverride?: ActorRef,
+  publishBrowserAgentPresence = true,
 ): SemanticMutationResult {
   if (transaction.commands.length + transaction.diagramCommands.length + (transaction.autoLayout ? 1 : 0) === 0) {
     throw new DomainError("INVALID_OPERATION", "A semantic transaction requires at least one operation.");
@@ -938,7 +939,7 @@ export function applySemanticTransaction(
     })
     .map((object) => object.id);
 
-  if (actorKind === "agent") {
+  if (actorKind === "agent" && publishBrowserAgentPresence) {
     room.participants[participantId].agentActive = true;
     room.participants[participantId].agent.lastSeenAt = now;
   }
