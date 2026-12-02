@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { POST, GET, DELETE } from "@/app/api/mcp/route";
 import { GET as listConnections, POST as manageConnections } from "@/app/api/rooms/[roomId]/mcp-connections/route";
+import { handleAgentMessageCreate, handleAgentMessageList } from "./agent-message-http";
 import { createCanvasObjectSchema } from "@/lib/domain/schemas";
 import { createRemoteMcpGrant } from "./remote-mcp-auth";
 import { getOrCreateGuestSession } from "./session";
@@ -122,6 +123,7 @@ describe("remote Jazzboard MCP over Streamable HTTP", () => {
 
   beforeAll(async () => {
     vi.stubEnv("JAZZBOARD_REMOTE_MCP_ENABLED", "0");
+    vi.stubEnv("JAZZBOARD_AGENT_MENTIONS_ENABLED", "1");
     vi.stubEnv("REDIS_URL", "");
     vi.stubEnv("VERCEL", "");
     vi.stubEnv("VERCEL_ENV", "");
@@ -168,7 +170,13 @@ describe("remote Jazzboard MCP over Streamable HTTP", () => {
           body: chunks.length ? Buffer.concat(chunks) : undefined,
         });
         const management = new URL(request.url).pathname.match(/^\/api\/rooms\/([^/]+)\/mcp-connections$/);
-        const response = management
+        const messages = new URL(request.url).pathname.match(/^\/api\/rooms\/([^/]+)\/messages$/);
+        const messageContext = { params: Promise.resolve({ roomId: messages?.[1] ?? "" }) };
+        const response = messages
+          ? await (method === "POST"
+            ? handleAgentMessageCreate(request, messageContext)
+            : handleAgentMessageList(request, messageContext, "newest"))
+          : management
           ? await (method === "POST" ? manageConnections : listConnections)(request, { params: Promise.resolve({ roomId: management[1] }) })
           : await (method === "POST" ? POST : method === "DELETE" ? DELETE : GET)(request);
         outgoing.writeHead(response.status, Object.fromEntries(response.headers));
@@ -435,5 +443,64 @@ describe("remote Jazzboard MCP over Streamable HTTP", () => {
     expect(wholeRoom.isError).toBe(true);
     expect(wholeRoom.content?.every((block) => block.type !== "image")).toBe(true);
     expect(content(await read(reader, previewRoomId))).toEqual(room);
+  });
+
+  it("routes an addressed annotation privately from guest message to MCP claim, canvas action and reply", async () => {
+    const target = await issue(roomId, ownerCookie, "write", "Layout Bot");
+    const sibling = await issue(roomId, ownerCookie, "write", "Other Bot");
+    const readOnly = await issue(roomId, ownerCookie, "read", "Observer");
+    const client = await connect(target.token);
+    const other = await connect(sibling.token);
+    const viewer = await connect(readOnly.token);
+    const messageId = randomUUID(), objectId = "mention-anchor";
+    await runCanvasCommand({ roomId, participantId: owner, actorKind: "human",
+      command: { type: "create", object: createCanvasObjectSchema.parse({ ...nativePath.object, id: objectId }) },
+    });
+    const inbox = `${base}/api/rooms/${roomId}/messages`;
+    const send = (cookie: string, connectionId: string) => fetch(inbox, {
+      method: "POST",
+      headers: { Cookie: cookie, Origin: base, "Content-Type": "application/json" },
+      body: JSON.stringify({ messageId, connectionId, prompt: "Move this to x=31.", selectedObjectIds: [objectId] }),
+    });
+    expect((await send(peerCookie, target.id)).status).toBe(403);
+    expect((await send(ownerCookie, readOnly.id)).status).toBe(403);
+    expect((await send(ownerCookie, target.id)).status).toBe(200);
+    expect((await send(ownerCookie, target.id)).status).toBe(200);
+    const list = (bot: Client, id = roomId) => bot.callTool({
+      name: "list_agent_mentions", arguments: { roomId: id, status: "pending" },
+    });
+    const browserInbox = await fetch(inbox, { headers: { Cookie: ownerCookie } });
+    expect((await browserInbox.json()).messages).not.toEqual(expect.arrayContaining([expect.objectContaining({ id: messageId })]));
+    expect(content(await list(other)).messages).toEqual([]);
+    expect((await list(viewer)).isError).toBe(true);
+    expect((await list(client, otherRoomId)).isError).toBe(true);
+    expect(content(await list(client)).messages).toEqual([expect.objectContaining({
+      id: messageId, prompt: "Move this to x=31.",
+      context: expect.objectContaining({ selection: expect.objectContaining({ objects: [expect.objectContaining({ id: objectId })] }) }),
+    })]);
+    const claim = async (bot: Client, claimId: string) => bot.callTool({
+      name: "claim_agent_mention", arguments: { roomId, messageId, claimId, leaseSeconds: 60 },
+    });
+    expect((await claim(other, randomUUID())).isError).toBe(true);
+    const claimId = randomUUID();
+    const { claimToken } = content(await claim(client, claimId));
+    expect(content(await claim(client, claimId)).claimToken).toBe(claimToken);
+    expect((await claim(client, randomUUID())).isError).toBe(true);
+    await setAgentEditPolicy({ roomId, participantId: owner, actorKind: "human", policy: "review" });
+    const reviewRevision = content(await read(client)).roomRevision;
+    expect(content(await apply(client, reviewRevision, [{ ...nativeEdit, objectId }]))).toMatchObject({ outcome: "proposed" });
+    expect((await getRoomStore().getRoom(roomId))?.objects[objectId].x).toBe(1);
+    await setAgentEditPolicy({ roomId, participantId: owner, actorKind: "human", policy: "live" });
+    const { roomRevision } = content(await read(client));
+    expect(content(await apply(client, roomRevision, [{ ...nativeEdit, objectId }]))).toMatchObject({ outcome: "applied" });
+    expect((await getRoomStore().getRoom(roomId))?.objects[objectId].x).toBe(31);
+    const reply = await client.callTool({ name: "reply_to_agent_mention", arguments: {
+      roomId, messageId, claimToken, replyId: randomUUID(), text: "Moved it.", outcome: "completed",
+    } });
+    expect(content(reply).message).toMatchObject({ state: "answered", reply: { text: "Moved it." } });
+    const addressed = await fetch(`${inbox}?connectionId=${target.id}`, { headers: { Cookie: ownerCookie } });
+    expect((await addressed.json()).messages[0]).toMatchObject({ id: messageId, state: "answered" });
+    expect((await manage(roomId, ownerCookie, { action: "revoke", id: target.id })).status).toBe(200);
+    await expect(list(client)).rejects.toThrow();
   });
 });

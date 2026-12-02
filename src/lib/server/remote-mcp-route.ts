@@ -1,5 +1,6 @@
 import { createMcpHandler } from "mcp-handler";
 
+import { registerAgentMentionEvents } from "@/lib/server/agent-mention-events";
 import { errorResponse, json, readJsonBody } from "@/lib/server/http";
 import { authenticateRemoteMcp } from "@/lib/server/remote-mcp-auth";
 import { loadRemoteMcpConfiguration } from "@/lib/server/remote-mcp-config";
@@ -9,7 +10,10 @@ function makeRemoteMcpRoute() {
   const config = loadRemoteMcpConfiguration();
   if (!config) return null;
 
-  const handler = createMcpHandler((server) => registerRemoteMcpTools(server, config), {
+  const handler = createMcpHandler((server) => {
+    registerRemoteMcpTools(server, config);
+    registerAgentMentionEvents(server);
+  }, {
     serverInfo: { name: "Jazzboard", version: "1.0.0" },
     maxSubscriptions: 0,
     telemetry: false,

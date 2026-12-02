@@ -91,6 +91,49 @@ describe("AskAgentPanel", () => {
     vi.mocked(apiRequest).mockResolvedValue({ ok: true, messages: [], totalMatched: 0, truncated: false });
   });
 
+  it("uses the chosen @mention's stable connection ID and does not offer view-only keys", async () => {
+    vi.mocked(apiRequest).mockImplementation(async (url, init) => {
+      if (String(url).endsWith("/mcp-connections")) return {
+        connections: [{ id: "layout-1", label: "Layout", access: "write" }, { id: "view", label: "Look", access: "read" }],
+      };
+      if (init?.method === "POST") return { ok: true, message: message({ prompt: "Tighten this layout." }) };
+      return { ok: true, messages: [], totalMatched: 0, truncated: false };
+    });
+    renderPanel([selectedObject], { remoteMcpEnabled: true });
+    await screen.findByRole("combobox", { name: "Agent recipient" });
+    const editor = screen.getByLabelText("What should your agent do?");
+    fireEvent.change(editor, { target: { value: "@" } });
+    expect(screen.queryByRole("button", { name: "@Look" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "@Layout" }));
+    fireEvent.change(editor, { target: { value: "Tighten this layout." } });
+    fireEvent.click(screen.getByRole("button", { name: "Send to @Layout" }));
+    await waitFor(() => {
+      const posted = vi.mocked(apiRequest).mock.calls.find(([, init]) => init?.method === "POST");
+      expect(JSON.parse(String(posted?.[1]?.body))).toMatchObject({
+        connectionId: "layout-1", selectedObjectIds: [selectedObject.id], prompt: "Tighten this layout.",
+      });
+    });
+  });
+
+  it("supports a board-level message when a remote bot is explicitly picked", async () => {
+    vi.mocked(apiRequest).mockImplementation(async (url, init) => {
+      if (String(url).endsWith("/mcp-connections")) return { connections: [{ id: "layout-1", label: "Layout", access: "write" }] };
+      if (init?.method === "POST") return { ok: true, message: message({ prompt: "Summarize this board." }) };
+      return { ok: true, messages: [], totalMatched: 0, truncated: false };
+    });
+    renderPanel([], { remoteMcpEnabled: true });
+    const picker = await screen.findByRole("combobox", { name: "Agent recipient" });
+    fireEvent.change(picker, { target: { value: "layout-1" } });
+    fireEvent.change(screen.getByLabelText("What should your agent do?"), { target: { value: "Summarize this board." } });
+    fireEvent.click(screen.getByRole("button", { name: "Send to @Layout" }));
+    await waitFor(() => {
+      const posted = vi.mocked(apiRequest).mock.calls.find(([, init]) => init?.method === "POST");
+      expect(JSON.parse(String(posted?.[1]?.body))).toMatchObject({
+        connectionId: "layout-1", selectedObjectIds: [], prompt: "Summarize this board.",
+      });
+    });
+  });
+
   it("keeps history accessible without a selection and explains why composing is disabled", async () => {
     vi.mocked(apiRequest).mockResolvedValue({ ok: true, messages: [message()], totalMatched: 1, truncated: false });
     renderPanel([]);

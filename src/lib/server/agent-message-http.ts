@@ -1,3 +1,6 @@
+import { after } from "next/server";
+
+import { DomainError } from "@/lib/domain/errors";
 import {
   agentMessageIdSchema,
   agentMessageListQuerySchema,
@@ -5,6 +8,9 @@ import {
   createAgentMessageSchema,
   replyAgentMessageSchema,
 } from "@/lib/agent-messages/schemas";
+
+import { dispatchAgentMention } from "./agent-mention-events";
+import { remoteGrantIdSchema } from "./remote-mcp-auth";
 
 import { errorResponse, json, readJsonBody, runMutationRequest } from "./http";
 import {
@@ -26,10 +32,13 @@ export async function handleAgentMessageList(
   try {
     const participantId = requireGuestParticipantId(request);
     const { roomId } = await context.params;
-    const query = agentMessageListQuerySchema.parse(
-      Object.fromEntries(new URL(request.url).searchParams),
-    );
-    const result = await listAgentMessages({ roomId, participantId, ...query, order });
+    const { connectionId: rawConnectionId, ...filters } = Object.fromEntries(new URL(request.url).searchParams);
+    const query = agentMessageListQuerySchema.parse(filters);
+    if (rawConnectionId !== undefined && order !== "newest") {
+      throw new DomainError("FORBIDDEN", "The browser agent cannot access a remote bot's inbox.");
+    }
+    const connectionId = rawConnectionId === undefined ? undefined : remoteGrantIdSchema.parse(rawConnectionId);
+    const result = await listAgentMessages({ roomId, participantId, connectionId, ...query, order });
     return json({ ok: true, ...result });
   } catch (error) {
     return errorResponse(error);
@@ -44,6 +53,9 @@ export async function handleAgentMessageCreate(
     const participantId = requireGuestParticipantId(request);
     const { roomId } = await context.params;
     const body = createAgentMessageSchema.parse(await readJsonBody(request));
+    if (body.connectionId && request.headers.get("origin") !== new URL(request.url).origin) {
+      throw new DomainError("FORBIDDEN", "Open Jazzboard to send an addressed request.");
+    }
     const message = await runMutationRequest({
       request,
       participantId,
@@ -53,6 +65,10 @@ export async function handleAgentMessageCreate(
       parsedBody: body,
       execute: () => createAgentMessage({ roomId, participantId, ...body }),
     });
+    if (body.connectionId && process.env.JAZZBOARD_MENTION_CALLBACK_ORIGIN) {
+      const connectionId = body.connectionId;
+      after(() => dispatchAgentMention(roomId, participantId, connectionId));
+    }
     return json({ ok: true, message });
   } catch (error) {
     return errorResponse(error);

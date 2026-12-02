@@ -13,10 +13,14 @@ export const createAgentMessageSchema = z
   .object({
     messageId: agentMessageIdSchema,
     prompt: z.string().trim().min(1).max(10_000),
-    selectedObjectIds: z.array(z.string().min(1).max(128)).min(1).max(100),
+    connectionId: z.uuid().optional(),
+    selectedObjectIds: z.array(z.string().min(1).max(128)).max(100),
   })
   .strict()
   .superRefine((input, context) => {
+    if (!input.connectionId && !input.selectedObjectIds.length) {
+      context.addIssue({ code: "custom", path: ["selectedObjectIds"], message: "Select at least one canvas object." });
+    }
     if (new Set(input.selectedObjectIds).size !== input.selectedObjectIds.length) {
       context.addIssue({
         code: "custom",

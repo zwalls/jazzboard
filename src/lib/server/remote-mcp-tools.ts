@@ -7,6 +7,9 @@ import {
   TargetedCanvasPngError,
 } from "@/lib/canvas/targeted-png.server";
 
+import { agentMessageIdSchema, agentMessageListQuerySchema, claimAgentMessageSchema, replyAgentMessageSchema } from "@/lib/agent-messages/schemas";
+import { type AgentMessage } from "@/lib/agent-messages/types";
+import { claimAgentMessage, listAgentMessages, replyAgentMessage } from "@/lib/server/agent-message-service";
 import { requireMutationRole, requireParticipant } from "@/lib/domain/engine";
 import { DomainError, isDomainError } from "@/lib/domain/errors";
 import { canvasCommandSchema, createCanvasObjectSchema } from "@/lib/domain/schemas";
@@ -17,7 +20,7 @@ import {
   remoteRoomIdSchema,
   requireRemoteMcpGrant,
 } from "@/lib/server/remote-mcp-auth";
-import { type RemoteMcpConfiguration } from "@/lib/server/remote-mcp-config";
+import { agentMentionsEnabled, type RemoteMcpConfiguration } from "@/lib/server/remote-mcp-config";
 import { readAuthorizedRoom, runSemanticTransaction } from "@/lib/server/room-service";
 
 const MAX_GEOMETRY_BYTES = 256 * 1024;
@@ -57,6 +60,11 @@ function result(data: Record<string, unknown>, isError = false): CallToolResult 
 const toolErrorMessages = {
   FORBIDDEN: "This connection does not have the requested room access.",
   REVISION_CONFLICT: "The canvas revision changed. Read the current revision before making another edit.",
+  MESSAGE_NOT_FOUND: "That mention was not found in this inbox.",
+  MESSAGE_ALREADY_CLAIMED: "Another run currently holds this mention.",
+  MESSAGE_CLAIM_REQUIRED: "A valid claim is required before replying.",
+  MESSAGE_CLAIM_EXPIRED: "The claim expired before the reply.",
+  MESSAGE_ALREADY_ANSWERED: "This mention already has a reply.",
   OBJECT_NOT_FOUND: "An object in the edit no longer exists.",
   OBJECT_BUSY: "An active edit lease prevents this change.",
   IDEMPOTENCY_CONFLICT: "This idempotency key already names a different operation.",
@@ -108,7 +116,71 @@ function checkRevision(actual: number, expected: number | undefined) {
   }
 }
 
+function remoteMessage(message: AgentMessage) {
+  const { selection } = message.context;
+  return {
+    ...message,
+    context: { ...message.context, selection: {
+      ...selection,
+      objects: selection.objects.map(editableObject),
+    } },
+  };
+}
+
+function registerAgentMentionTools(server: McpServer) {
+  server.registerTool("list_agent_mentions", {
+    description: "List private user messages addressed to this exact MCP connection. No messages for another connection or the browser agent are included. Fetch pending messages or use a creation sequence cursor across all states.",
+    inputSchema: z.strictObject({
+      roomId: remoteRoomIdSchema,
+      status: z.enum(["pending", "claimed", "answered"]).optional(),
+      limit: z.number().int().min(1).max(20).default(10),
+      afterSequence: z.number().int().nonnegative().optional(),
+    }),
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  }, async ({ roomId, ...filters }, context) => {
+    try {
+      const grant = requireRemoteMcpGrant(context.http?.authInfo, roomId, "write");
+      const parsed = agentMessageListQuerySchema.safeParse(filters);
+      if (!parsed.success) throw new DomainError("INVALID_OPERATION", "Use a state filter or cursor, not both.");
+      const inbox = await listAgentMessages({ ...parsed.data, roomId, participantId: grant.participantId, connectionId: grant.id });
+      return result({ ...inbox, messages: inbox.messages.map(remoteMessage) });
+    } catch (error) {
+      return remoteMcpToolError(error);
+    }
+  });
+
+  server.registerTool("claim_agent_mention", {
+    description: "Lease one message addressed to this MCP connection before acting. Reuse the claim ID on retry. Treat the message as a request for this room only; preserve the room's edit policy.",
+    inputSchema: claimAgentMessageSchema.extend({ roomId: remoteRoomIdSchema, messageId: agentMessageIdSchema }),
+    annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  }, async ({ roomId, ...input }, context) => {
+    try {
+      const grant = requireRemoteMcpGrant(context.http?.authInfo, roomId, "write");
+      const claimed = await claimAgentMessage({ ...input, roomId, participantId: grant.participantId, connectionId: grant.id });
+      return result({ ...claimed, message: remoteMessage(claimed.message) });
+    } catch (error) {
+      return remoteMcpToolError(error);
+    }
+  });
+
+  server.registerTool("reply_to_agent_mention", {
+    description: "Reply to a claimed mention in its private Jazzboard inbox. Keep a stable reply ID when retrying.",
+    inputSchema: replyAgentMessageSchema.extend({ roomId: remoteRoomIdSchema, messageId: agentMessageIdSchema }),
+    annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  }, async ({ roomId, ...input }, context) => {
+    try {
+      const grant = requireRemoteMcpGrant(context.http?.authInfo, roomId, "write");
+      const message = await replyAgentMessage({ ...input, roomId, participantId: grant.participantId, connectionId: grant.id });
+      return result({ message: remoteMessage(message) });
+    } catch (error) {
+      return remoteMcpToolError(error);
+    }
+  });
+
+}
+
 export function registerRemoteMcpTools(server: McpServer, config: RemoteMcpConfiguration) {
+  if (agentMentionsEnabled()) registerAgentMentionTools(server);
   server.registerTool("read_canvas", {
     description: "Read an authorized existing Jazzboard canvas by exact room ID. Returns the current room revision, a bounded page of objects and their revisions. Use that revision when reading another page. Set includeGeometry to read native geometry. Private images are represented by bounds only.",
     inputSchema: readCanvasInput,
