@@ -175,3 +175,8 @@
     padding-block: 8px;
   }
 }
+
+.recipient { border: 1px solid var(--line); border-radius: 8px; color: var(--ink); font: inherit; font-size: 11px; margin-bottom: 8px; max-width: 100%; padding: 6px 8px; }
+.mentionList { display: grid; gap: 3px; margin-top: 4px; font-size: 11px; }
+.mentionList button { border-radius: 6px; color: var(--brand-deep); min-height: 34px; padding: 5px 8px; text-align: left; }
+.mentionList button:hover, .mentionList button:focus-visible { background: var(--brand-soft); }

@@ -23,6 +23,8 @@ import styles from "./ask-agent-panel.module.css";
 const POLL_INTERVAL_MS = 8_000;
 export const ASK_AGENT_PANEL_ID = "ask-agent-panel";
 
+type AgentConnection = { id: string; label: string; access: "read" | "write" };
+
 type MessageListResponse = { ok: true } & AgentMessageListResult;
 
 function errorMessage(error: unknown): string {
@@ -66,12 +68,14 @@ function sameObjectIds(left: readonly string[], right: readonly string[]): boole
 
 export function AskAgentPanel({
   roomId,
+  remoteMcpEnabled = false,
   selection,
   onClose,
   onFocus,
   onAnnounce,
 }: {
   roomId: string;
+  remoteMcpEnabled?: boolean;
   selection: CanvasObject[];
   onClose(): void;
   onFocus(objectIds: string[]): void;
@@ -79,6 +83,13 @@ export function AskAgentPanel({
 }) {
   const [messages, setMessages] = useState<AgentMessage[]>([]);
   const [prompt, setPrompt] = useState("");
+  const [connections, setConnections] = useState<AgentConnection[]>([]);
+  const [connectionId, setConnectionId] = useState("");
+  const recipient = connections.find((connection) => connection.id === connectionId);
+  const canCompose = selection.length > 0 || !!recipient || connections.length > 0;
+  const mention = !recipient && remoteMcpEnabled && prompt.startsWith("@");
+  const mentionMatches = mention ? connections.filter((connection) =>
+    connection.label.toLocaleLowerCase().startsWith(prompt.slice(1).trim().toLocaleLowerCase())) : [];
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -88,11 +99,42 @@ export function AskAgentPanel({
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const mountedRef = useRef(true);
   const pollControllerRef = useRef<AbortController | null>(null);
-  const draftMessageRef = useRef<{ id: string; prompt: string; selectedObjectIds: string[] } | null>(null);
+  const draftMessageRef = useRef<{ id: string; prompt: string; selectedObjectIds: string[]; connectionId: string } | null>(null);
   const messagesRef = useRef<AgentMessage[] | null>(null);
   const announcedSentIdsRef = useRef(new Set<string>());
   const onAnnounceRef = useRef(onAnnounce);
   const messagesUrl = `/api/rooms/${encodeURIComponent(roomId)}/messages`;
+
+  useEffect(() => {
+    if (!remoteMcpEnabled) return;
+    const controller = new AbortController();
+    void apiRequest<{ connections: AgentConnection[] }>(
+      `/api/rooms/${encodeURIComponent(roomId)}/mcp-connections`,
+      { method: "GET", signal: controller.signal },
+    ).then(({ connections }) => {
+      if (!controller.signal.aborted) setConnections(connections.filter((entry) => entry.access === "write"));
+    }).catch(() => {
+      if (!controller.signal.aborted) setConnections([]);
+    });
+    return () => controller.abort();
+  }, [remoteMcpEnabled, roomId]);
+
+  function pickRecipient(id: string, clearMention = false) {
+    if (id === connectionId) return;
+    pollControllerRef.current?.abort();
+    pollControllerRef.current = null;
+    draftMessageRef.current = null;
+    messagesRef.current = null;
+    setMessages([]);
+    setError(null);
+    setSendError(null);
+    setLoading(true);
+    setConnectionId(id);
+    if (clearMention) {
+      setPrompt("");
+      textareaRef.current?.focus();
+    }
+  }
 
   useEffect(() => {
     onAnnounceRef.current = onAnnounce;
@@ -115,7 +157,7 @@ export function AskAgentPanel({
     const controller = new AbortController();
     pollControllerRef.current = controller;
     try {
-      const response = await apiRequest<MessageListResponse>(`${messagesUrl}?limit=40`, {
+      const response = await apiRequest<MessageListResponse>(`${messagesUrl}?limit=40${connectionId ? `&connectionId=${encodeURIComponent(connectionId)}` : ""}`, {
         method: "GET",
         signal: controller.signal,
       });
@@ -125,6 +167,7 @@ export function AskAgentPanel({
       const reconciled = draft
         ? response.messages.find((message) =>
             message.id === draft.id
+            && draft.connectionId === connectionId
             && message.prompt === draft.prompt
             && sameObjectIds(message.context.selection.objectIds, draft.selectedObjectIds))
         : null;
@@ -162,7 +205,7 @@ export function AskAgentPanel({
         if (mountedRef.current) setLoading(false);
       }
     }
-  }, [announceSent, messagesUrl]);
+  }, [announceSent, connectionId, messagesUrl]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -195,7 +238,7 @@ export function AskAgentPanel({
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const cleanPrompt = prompt.trim();
-    if (!cleanPrompt || !selection.length || submitting) return;
+    if (!cleanPrompt || (!selection.length && !recipient) || submitting || mention) return;
     setSubmitting(true);
     setSendError(null);
     pollControllerRef.current?.abort();
@@ -207,17 +250,19 @@ export function AskAgentPanel({
       const draft = draftMessageRef.current;
       const sameRequest = draft
         && draft.prompt === cleanPrompt
+        && draft.connectionId === connectionId
         && draft.selectedObjectIds.length === selectedObjectIds.length
         && draft.selectedObjectIds.every((objectId, index) => objectId === selectedObjectIds[index]);
       const messageId = sameRequest ? draft.id : `message_${crypto.randomUUID()}`;
       attemptedMessageId = messageId;
-      draftMessageRef.current = { id: messageId, prompt: cleanPrompt, selectedObjectIds };
+      draftMessageRef.current = { id: messageId, prompt: cleanPrompt, selectedObjectIds, connectionId };
       const response = await apiRequest<{ ok: true; message: AgentMessage }>(messagesUrl, {
         method: "POST",
         body: JSON.stringify({
           messageId,
           prompt: cleanPrompt,
           selectedObjectIds,
+          ...(connectionId ? { connectionId } : {}),
         }),
       });
       if (draftMessageRef.current?.id === messageId) draftMessageRef.current = null;
@@ -244,6 +289,9 @@ export function AskAgentPanel({
     if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
       event.preventDefault();
       event.currentTarget.form?.requestSubmit();
+    } else if (event.key === "Enter" && mention && mentionMatches.length === 1) {
+      event.preventDefault();
+      pickRecipient(mentionMatches[0].id, true);
     }
   }
 
@@ -256,6 +304,18 @@ export function AskAgentPanel({
       </div>
 
       <form className={styles.composer} onSubmit={(event) => void submit(event)}>
+        {connections.length > 0 ? (
+          <select className={styles.recipient} aria-label="Agent recipient" value={connectionId}
+            onChange={(event) => pickRecipient(event.target.value, mention)} disabled={submitting}>
+            <option value="">Browser agent</option>
+            {connections.map((connection) => (
+              <option key={connection.id} value={connection.id}>
+                @{connection.label}{connections.filter((entry) => entry.label === connection.label).length > 1
+                  ? ` · ${connection.id.slice(0, 8)}` : ""}
+              </option>
+            ))}
+          </select>
+        ) : null}
         <label htmlFor="ask-agent-prompt">What should your agent do?</label>
         <textarea
           ref={textareaRef}
@@ -265,12 +325,23 @@ export function AskAgentPanel({
           onKeyDown={handleComposerKeyDown}
           maxLength={10_000}
           rows={3}
-          placeholder={selection.length ? "Review these items, answer a question, or make a change…" : "Select one or more canvas items to include as context."}
-          disabled={!selection.length || submitting}
+          placeholder={recipient ? `Message @${recipient.label}…` : connections.length ? "Type @ to pick a bot…" : selection.length ? "Review these items, answer a question, or make a change…" : "Select one or more canvas items to include as context."}
+          disabled={!canCompose || submitting}
           aria-describedby="ask-agent-composer-help"
         />
+        {mention ? (
+          <div className={styles.mentionList} role="group" aria-label="Matching agents">
+            {mentionMatches.map((connection) => (
+              <button key={connection.id} type="button" onClick={() => pickRecipient(connection.id, true)}>
+                @{connection.label}{connections.filter((entry) => entry.label === connection.label).length > 1
+                  ? ` · ${connection.id.slice(0, 8)}` : ""}
+              </button>
+            ))}
+            {!mentionMatches.length ? <span>No matching edit-enabled bot.</span> : null}
+          </div>
+        ) : null}
         <div className={styles.composerMeta} id="ask-agent-composer-help">
-          <span>{selection.length ? "This prompt is visible only to your agent." : "Select a canvas item, close this panel, then open Ask again."}</span>
+          <span>{recipient ? `Private to @${recipient.label}.` : selection.length ? "This prompt is visible only to your agent." : canCompose ? "Pick a bot to send a board message." : "Select a canvas item, close this panel, then open Ask again."}</span>
           <span>⌘/Ctrl + Enter to send</span>
         </div>
         {selection.length ? (
@@ -282,15 +353,15 @@ export function AskAgentPanel({
             ))}
           </div>
         ) : (
-          <p className={styles.selectionRequired}>A selection is required to send a new message. Your message history is still available below.</p>
+          !canCompose ? <p className={styles.selectionRequired}>A selection is required to send a new message. Your message history is still available below.</p> : null
         )}
         <div className={styles.composerActions}>
           <button type="button" className={styles.refreshButton} disabled={loading} onClick={() => void refresh(true)}>
             <RefreshCw className={loading ? styles.spin : ""} size={13} /> Refresh
           </button>
-          <button type="submit" className={styles.sendButton} disabled={!selection.length || !prompt.trim() || submitting}>
+          <button type="submit" className={styles.sendButton} disabled={(!selection.length && !recipient) || !prompt.trim() || submitting || mention}>
             {submitting ? <LoaderCircle className={styles.spin} size={14} /> : <Send size={14} />}
-            {submitting ? "Sending…" : "Send to agent"}
+            {submitting ? "Sending…" : recipient ? `Send to @${recipient.label}` : "Send to agent"}
           </button>
         </div>
         {sendError ?? error ? <p className={styles.error} role="alert">{sendError ?? error}</p> : null}

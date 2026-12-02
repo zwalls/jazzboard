@@ -56,6 +56,7 @@ export type AgentMessage = {
 };
 
 export type CreateAgentMessageRequest = {
+  connectionId?: string;
   messageId: string;
   prompt: string;
   selectedObjectIds: string[];

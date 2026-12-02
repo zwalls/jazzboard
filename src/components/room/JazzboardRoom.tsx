@@ -137,7 +137,7 @@ function objectLabel(room: RoomState, objectId: string): string {
   return "Freehand annotation";
 }
 
-export function JazzboardRoom({ roomId, remoteMcpEnabled = false }: { roomId: string; remoteMcpEnabled?: boolean }) {
+export function JazzboardRoom({ roomId, remoteMcpEnabled = false, agentMentionsEnabled = false }: { roomId: string; remoteMcpEnabled?: boolean; agentMentionsEnabled?: boolean }) {
   const router = useRouter();
   const controller = useRoom(roomId);
   const mobileLayout = useCanvasMobileLayout();
@@ -1319,6 +1319,7 @@ export function JazzboardRoom({ roomId, remoteMcpEnabled = false }: { roomId: st
       {askSelection ? (
         <AskAgentPanel
           roomId={room.id}
+          remoteMcpEnabled={remoteMcpEnabled && agentMentionsEnabled}
           selection={askSelection}
           onClose={closeAskPanel}
           onFocus={focusReviewObjects}

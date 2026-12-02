@@ -14,6 +14,8 @@ import {
   agentMessageRequestFingerprint,
   getAgentMessageStore,
 } from "./agent-message-store";
+import { listRemoteMcpGrants } from "./remote-mcp-auth";
+import { agentMentionsEnabled, loadRemoteMcpConfiguration } from "./remote-mcp-config";
 import { getRoomStore } from "./room-store";
 
 async function readParticipantRoom(roomId: string, participantId: string): Promise<{
@@ -97,20 +99,30 @@ export function snapshotAgentMessageContext(
   };
 }
 
+async function messageScope(roomId: string, participantId: string, connectionId?: string) {
+  if (!connectionId) return { roomId, participantId };
+  const config = agentMentionsEnabled() && loadRemoteMcpConfiguration();
+  const connection = config && (await listRemoteMcpGrants(config.resource, roomId, participantId))
+    .find((grant) => grant.id === connectionId && grant.access === "write");
+  if (!connection) throw new DomainError("FORBIDDEN", "This agent inbox is unavailable.");
+  return { roomId, participantId: `remote:${connection.id}`, label: connection.label };
+}
+
 export async function createAgentMessage(input: {
   roomId: string;
   participantId: string;
   messageId: string;
+  connectionId?: string;
   prompt: string;
   selectedObjectIds: string[];
 }): Promise<AgentMessage> {
-  if (input.selectedObjectIds.length === 0) {
+  if (input.selectedObjectIds.length === 0 && !input.connectionId) {
     throw new DomainError("INVALID_OPERATION", "Select at least one canvas object before asking the agent.");
   }
   const { room, participant } = await readParticipantRoom(input.roomId, input.participantId);
   const createdAt = Date.now();
   return getAgentMessageStore().create(
-    { roomId: room.id, participantId: participant.participantId },
+    await messageScope(room.id, participant.participantId, input.connectionId),
     {
       id: input.messageId,
       prompt: input.prompt,
@@ -125,6 +137,7 @@ export async function createAgentMessage(input: {
 export async function listAgentMessages(input: {
   roomId: string;
   participantId: string;
+  connectionId?: string;
   status?: "pending" | "claimed" | "answered";
   limit: number;
   afterSequence?: number;
@@ -132,7 +145,7 @@ export async function listAgentMessages(input: {
 }): Promise<AgentMessageListResult> {
   const { room, participant } = await readParticipantRoom(input.roomId, input.participantId);
   return getAgentMessageStore().list(
-    { roomId: room.id, participantId: participant.participantId },
+    await messageScope(room.id, participant.participantId, input.connectionId),
     { status: input.status, limit: input.limit, afterSequence: input.afterSequence, order: input.order },
   );
 }
@@ -141,12 +154,13 @@ export async function claimAgentMessage(input: {
   roomId: string;
   participantId: string;
   messageId: string;
+  connectionId?: string;
   claimId: string;
   leaseSeconds: number;
 }): Promise<{ message: AgentMessage; claimToken: string }> {
   const { room, participant } = await readParticipantRoom(input.roomId, input.participantId);
   return getAgentMessageStore().claim({
-    scope: { roomId: room.id, participantId: participant.participantId },
+    scope: await messageScope(room.id, participant.participantId, input.connectionId),
     messageId: input.messageId,
     claimId: input.claimId,
     leaseSeconds: input.leaseSeconds,
@@ -158,6 +172,7 @@ export async function replyAgentMessage(input: {
   roomId: string;
   participantId: string;
   messageId: string;
+  connectionId?: string;
   replyId: string;
   claimToken: string;
   text: string;
@@ -165,8 +180,10 @@ export async function replyAgentMessage(input: {
 }): Promise<AgentMessage> {
   const { room, participant } = await readParticipantRoom(input.roomId, input.participantId);
   const now = Date.now();
+  const scope = await messageScope(room.id, participant.participantId, input.connectionId);
+  const author = actorFor(participant, "agent");
   return getAgentMessageStore().reply({
-    scope: { roomId: room.id, participantId: participant.participantId },
+    scope,
     messageId: input.messageId,
     claimToken: input.claimToken,
     replyFingerprint: agentMessageReplyFingerprint(input),
@@ -176,7 +193,7 @@ export async function replyAgentMessage(input: {
       text: input.text,
       outcome: input.outcome,
       createdAt: now,
-      author: actorFor(participant, "agent"),
+      author: scope.label ? { ...author, displayName: scope.label } : author,
     },
   });
 }

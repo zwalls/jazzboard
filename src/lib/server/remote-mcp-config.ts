@@ -1,5 +1,9 @@
 export type RemoteMcpConfiguration = { resource: URL };
 
+export function agentMentionsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.JAZZBOARD_AGENT_MENTIONS_ENABLED === "1";
+}
+
 export function loadRemoteMcpConfiguration(env: NodeJS.ProcessEnv = process.env): RemoteMcpConfiguration | null {
   if (env.JAZZBOARD_REMOTE_MCP_ENABLED !== "1") return null;
   try {

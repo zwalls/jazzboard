@@ -8,12 +8,19 @@
     },
     "src/app/api/cron/assets/cleanup/route.ts": {
       "maxDuration": 60
+    },
+    "src/app/api/cron/agent-mentions/route.ts": {
+      "maxDuration": 60
     }
   },
   "crons": [
     {
       "path": "/api/cron/assets/cleanup",
       "schedule": "0 4 * * *"
+    },
+    {
+      "path": "/api/cron/agent-mentions",
+      "schedule": "* * * * *"
     }
   ]
 }
