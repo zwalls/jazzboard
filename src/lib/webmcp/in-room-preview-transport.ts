@@ -6,6 +6,7 @@ import {
   type CanvasPreviewPresenter,
   type CanvasPreviewTransportAdapter,
 } from "./canvas-preview";
+import { INSPECTION_LEASE_RULE } from "./inspection-guidance";
 import { disposeLiveCanvasPreviews } from "./live-canvas-preview";
 
 function serializedByteLength(value: unknown): number {
@@ -114,6 +115,7 @@ export class InRoomCanvasPreviewTransport implements CanvasPreviewTransportAdapt
           };
     const pixelCaptureProtocol = {
       schemaVersion: 5 as const,
+      leaseCheck: INSPECTION_LEASE_RULE,
       capture: "stable_clean_viewport_while_validation_is_active" as const,
       crop: "screenshotClip_is_the_scoped_inspection_region_within_clean_viewport_pixels" as const,
       reason: "A clean full-viewport capture keeps responsive canvas geometry stable, avoids clipped-capture reflow, and requires no external image-cropping library. The exact screenshotClip remains the primary inspection region; surrounding clean canvas is composition context.",
@@ -206,6 +208,7 @@ export class InRoomCanvasPreviewTransport implements CanvasPreviewTransportAdapt
       schemaVersion: 1,
       executeBeforeExpiresAt: presentation.expiresAt,
       validationSelector: presentation.validation?.activeSelector ?? null,
+      leaseCheck: pixelCaptureProtocol.leaseCheck,
       capture: pixelCaptureProtocol.copyReady.cleanViewport,
       inspect: pixelCaptureProtocol.copyReady.inspect,
       completionGate: pixelCaptureProtocol.completionGate,
@@ -226,11 +229,11 @@ export class InRoomCanvasPreviewTransport implements CanvasPreviewTransportAdapt
       visualInspectionStatus: "not_performed" as const,
     };
     const completePixelInspection =
-      "Execute pixelCaptureProtocol.copyReady.cleanViewport before expiresAt or invalidation and inspect inspectionPixels, including the exact inspectionRegion plus its clean canvas context, for readability, crossings, clearance, endpoints, and labels. Do not substitute an ordinary unclean or invalidated viewport or report visual QA as passed from JSON alone. If the clean capture is blank despite visible semantic targets, execute pixelCaptureProtocol.onBlankCapture once: reframe the exact scope and immediately capture the newly returned cleanViewport. Only if that second clean capture is still blank or unavailable, report pixel inspection unavailable.";
+      "Follow pixelCaptureProtocol.leaseCheck and execute pixelCaptureProtocol.copyReady.cleanViewport before expiresAt or invalidation and inspect inspectionPixels, including the exact inspectionRegion plus its clean canvas context, for readability, crossings, clearance, endpoints, and labels. Do not substitute an ordinary unclean or invalidated viewport or report visual QA as passed from JSON alone. If the clean capture is blank despite visible semantic targets, execute pixelCaptureProtocol.onBlankCapture once: reframe the exact scope and immediately capture the newly returned cleanViewport. Only if that second clean capture is still blank or unavailable, report pixel inspection unavailable.";
     const nextStep = geometryCoverageStatus === "partial"
       ? visualQuality?.status === "fail"
         ? `Supported deterministic geometry already has a known failure and ${unsupportedGeometryLabel} coverage is partial. Fix every finding, rerun exact-revision analysis, then frame the live canvas again and inspect all pixels including unsupported geometry; framing itself is not visual QA.`
-        : `Deterministic geometry coverage is partial because ${unsupportedGeometryLabel} require pixel inspection; report.status is not a complete geometry certification. Execute pixelCaptureProtocol.copyReady.cleanViewport before expiresAt or invalidation and inspect inspectionPixels, including the exact inspectionRegion and its clean canvas context, for readability, crossings, clearance, endpoints, and labels. Do not substitute an ordinary unclean or invalidated viewport. If the clean capture is blank despite visible semantic targets, execute onBlankCapture once and inspect the newly returned clean viewport. Revise and repeat when needed.`
+        : `Deterministic geometry coverage is partial because ${unsupportedGeometryLabel} require pixel inspection; report.status is not a complete geometry certification. Follow pixelCaptureProtocol.leaseCheck and execute pixelCaptureProtocol.copyReady.cleanViewport before expiresAt or invalidation and inspect inspectionPixels, including the exact inspectionRegion and its clean canvas context, for readability, crossings, clearance, endpoints, and labels. Do not substitute an ordinary unclean or invalidated viewport. If the clean capture is blank despite visible semantic targets, execute onBlankCapture once and inspect the newly returned clean viewport. Revise and repeat when needed.`
       : geometryQualityStatus === "fail"
         ? `Known deterministic geometry failures remain. For a conventional diagram or any acceptance criterion forbidding overlap, truncation, intrusion, or ambiguous routing, do not claim completion: correct every unintended failure, reinspect the newest exact revisions, then capture pixels. Deliberate user-requested geometry remains valid when explicitly preserved. ${completePixelInspection}`
         : geometryQualityStatus === "warning"

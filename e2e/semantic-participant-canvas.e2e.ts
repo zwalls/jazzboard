@@ -10,6 +10,7 @@ import {
   type Route,
 } from "@playwright/test";
 import { readFile } from "node:fs/promises";
+import { captureInspection, type InspectionFrame } from "./inspection-capture";
 
 import {
   connectorObject,
@@ -369,6 +370,27 @@ async function callWebMcpTool<T>(page: Page, name: string, input: Record<string,
 function successData<T>(result: WebMcpResult<T>): T {
   if (!result.ok) throw new Error(`${result.tool}: ${result.error.code} ${result.error.message}`);
   return result.data;
+}
+
+async function addInspectionMarker(page: Page, roomId: string) {
+  const [chooser] = await Promise.all([
+    page.waitForEvent("filechooser"),
+    page.getByRole("button", { name: "Image tool" }).click(),
+  ]);
+  await chooser.setFiles({ name: "marker.png", mimeType: "image/png", buffer: TINY_PNG });
+  const dialog = page.getByRole("dialog", { name: "Add an accessible image" });
+  await dialog.getByLabel("Image description").fill("Delayed marker");
+  await dialog.getByRole("button", { name: "Add to canvas" }).click();
+  const marker = async () => Object.values((await getRoom(page.request, roomId)).room.objects)
+    .find((object) => object.kind === "image");
+  await expect.poll(marker, { timeout: 20_000 }).toBeDefined();
+  const { id: objectId, revision: expectedRevision } = (await marker())!;
+  await expect(semanticObject(page, objectId).locator("image")).toBeVisible();
+  const frame = async () => successData(await callWebMcpTool<InspectionFrame>(page, "render_canvas_preview", {
+    scope: { kind: "objects", targets: [{ objectId, expectedRevision }] },
+    padding: 24,
+  }));
+  return { frame, objectId, expectedRevision };
 }
 
 async function expectSemanticParticipant(page: Page) {
@@ -938,15 +960,15 @@ test.describe("first-party semantic participant canvas", () => {
     );
     await expect(semanticObject(page, imageState.id).locator("image.semantic-canvas-object__image")).toBeVisible();
 
-    const preview = successData(await callWebMcpTool<{
-      screenshotClip: { x: number; y: number; width: number; height: number };
-    }>(page, "render_canvas_preview", {
+    const frame = async () => successData(await callWebMcpTool<InspectionFrame>(page, "render_canvas_preview", {
       scope: { kind: "objects", targets: [{ objectId: imageState.id, expectedRevision: imageState.revision }] },
       padding: 24,
     }));
+    const { pixels: previewPng } = await captureInspection(page, frame, ({ screenshotClip }) =>
+      page.screenshot({ clip: screenshotClip }));
     await expect(page.getByRole("dialog", { name: "Canvas preview" })).toHaveCount(0);
-    const previewPng = await page.screenshot({ clip: preview.screenshotClip });
     expect(await sourceColorPixels(page, previewPng)).toBeGreaterThan(0);
+    await page.keyboard.press("Escape");
 
     await page.getByRole("button", { name: "Board menu" }).click();
     await page.getByRole("menuitem", { name: "Export" }).click();
@@ -1056,39 +1078,92 @@ test.describe("first-party semantic participant canvas", () => {
       await route.continue();
     });
     try {
-      const [chooser] = await Promise.all([
-        page.waitForEvent("filechooser"),
-        page.getByRole("button", { name: "Image tool" }).click(),
-      ]);
-      await chooser.setFiles({ name: "marker.png", mimeType: "image/png", buffer: TINY_PNG });
-      const dialog = page.getByRole("dialog", { name: "Add an accessible image" });
-      await dialog.getByLabel("Image description").fill("Delayed marker");
-      await dialog.getByRole("button", { name: "Add to canvas" }).click();
-      const marker = async () => Object.values((await getRoom(page.request, host.room.id)).room.objects)
-        .find((object) => object.kind === "image");
-      await expect.poll(marker, { timeout: 20_000 }).toBeDefined();
-      const { id: objectId, revision: expectedRevision } = (await marker())!;
-      await expect(semanticObject(page, objectId).locator("image")).toBeVisible();
+      const { frame } = await addInspectionMarker(page, host.room.id);
       let completed = false;
-      const pending = callWebMcpTool<{ screenshotClip: PreviewPageBounds }>(page, "render_canvas_preview", {
-        scope: { kind: "objects", targets: [{ objectId, expectedRevision }] },
-        padding: 24,
-      }).finally(() => { completed = true; });
+      const pending = captureInspection(page, async () => {
+        const result = await frame();
+        completed = true;
+        return result;
+      }, ({ screenshotClip }) => page.screenshot({ clip: screenshotClip }));
       await Promise.race([
         page.locator("[data-canvas-inspection-token]").waitFor({ state: "attached" }),
-        pending.then(successData),
+        pending,
       ]);
       await page.evaluate(async () => {
         for (let i = 0; i < 4; i++) await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
       });
       expect(completed).toBe(false);
       release();
-      const preview = successData(await pending);
-      const previewPng = await page.screenshot({ clip: preview.screenshotClip });
+      const { pixels: previewPng } = await pending;
       expect(await sourceColorPixels(page, previewPng)).toBeGreaterThan(0);
     } finally {
       release();
     }
+  });
+
+  test("discards stale inspection pixels and reframes only the original marker revision once", async ({ page }) => {
+    const host = await createRoomViaApi(page.request, "Ivy Image", "Inspection lease");
+    await installWebMcpShim(page);
+    await page.goto(`/room/${encodeURIComponent(host.room.id)}`);
+    await expectSemanticParticipant(page);
+    await expect.poll(() => webMcpToolNames(page)).toContain("render_canvas_preview");
+    const { frame, objectId, expectedRevision } = await addInspectionMarker(page, host.room.id);
+    const screenshot = (view: InspectionFrame) => page.screenshot({ clip: view.screenshotClip });
+    const initial = await captureInspection(page, frame, screenshot);
+    expect(await sourceColorPixels(page, initial.pixels)).toBeGreaterThan(0);
+
+    // Delay delivery of a real screenshot until a document change has revoked
+    // its lease. Even a PNG with the expected marker is no longer evidence.
+    const changeDocument = async (view: InspectionFrame) => {
+      successData(await callWebMcpTool(page, "apply_canvas_transaction", {
+        intent: "Add an unrelated note outside the inspection",
+        operations: [{ op: "create_node", tempRef: "note", label: "Note", nodeType: "component", x: -900, y: -800 }],
+      }));
+      await expect(page.locator(view.validation.activeSelector)).toHaveCount(0);
+    };
+    let requests = 0;
+    const before = await captureInspection(page, async () => {
+      const view = await frame();
+      if (++requests === 1) await changeDocument(view);
+      return view;
+    }, (view) => {
+      expect(requests).toBe(2);
+      return screenshot(view);
+    });
+    expect(await sourceColorPixels(page, before.pixels)).toBeGreaterThan(0);
+
+    const captures: Buffer[] = [];
+    const recovered = await captureInspection(page, frame, async (view) => {
+      const png = await screenshot(view);
+      captures.push(png);
+      if (captures.length === 1) await changeDocument(view);
+      return png;
+    });
+    expect(captures).toHaveLength(2);
+    expect(await sourceColorPixels(page, captures[0])).toBeGreaterThan(0);
+    expect(recovered.pixels).toBe(captures[1]);
+    expect(await sourceColorPixels(page, recovered.pixels)).toBeGreaterThan(0);
+
+    let invalidations = 0;
+    await expect(captureInspection(page, frame, async (view) => {
+      const png = await screenshot(view);
+      await changeDocument(view);
+      invalidations++;
+      return png;
+    })).rejects.toThrow("Inspection invalidated twice");
+    expect(invalidations).toBe(2);
+
+    let attempts = 0;
+    await expect(captureInspection(page, frame, async (view) => {
+      const png = await screenshot(view);
+      attempts++;
+      successData(await callWebMcpTool(page, "move_objects", {
+        targets: [{ objectId, expectedRevision, x: 200, y: 400 }],
+      }));
+      await expect(page.locator(view.validation.activeSelector)).toHaveCount(0);
+      return png;
+    })).rejects.toThrow("OBJECT_REVISION_CONFLICT");
+    expect(attempts).toBe(1);
   });
 
   test("creates, analyzes, renders, and pixel-checks a dense diagram through page WebMCP", async ({ page }) => {
@@ -1237,8 +1312,7 @@ test.describe("first-party semantic participant canvas", () => {
     });
     expect(analysis.visualInspectionStatus).toBe("not_performed");
 
-    const preview = successData(await callWebMcpTool<{
-      screenshotClip: { x: number; y: number; width: number; height: number };
+    const frame = async () => successData(await callWebMcpTool<InspectionFrame & {
       pixelCaptureProtocol: {
         schemaVersion: 5;
         copyReady: {
@@ -1319,6 +1393,13 @@ test.describe("first-party semantic participant canvas", () => {
       pixelRatio: 1,
       maxBytes: 4_000_000,
     }));
+    const { preview, pixels: { cleanViewportPng, previewPng } } = await captureInspection(page, frame, async (view, checkLease) => {
+      const cleanViewportPng = await page.screenshot(view.pixelCaptureProtocol.copyReady.cleanViewport.arguments);
+      await checkLease();
+      const previewPng = await page.screenshot({ clip: view.pixelCaptureProtocol.copyReady.directClip.arguments.clip });
+      return { cleanViewportPng, previewPng };
+    });
+    expect(cleanViewportPng.byteLength).toBeGreaterThan(10_000);
     expect(preview).toMatchObject({
       pageBounds: {
         x: expect.any(Number),
@@ -1404,13 +1485,6 @@ test.describe("first-party semantic participant canvas", () => {
     expect(preview.pixelCaptureProtocol.copyReady.cleanViewport.inspectionRegion).toEqual({
       coordinateSpace: "viewport-css-pixels",
       ...preview.screenshotClip,
-    });
-    const cleanViewportPng = await page.screenshot(
-      preview.pixelCaptureProtocol.copyReady.cleanViewport.arguments,
-    );
-    expect(cleanViewportPng.byteLength).toBeGreaterThan(10_000);
-    const previewPng = await page.screenshot({
-      clip: preview.pixelCaptureProtocol.copyReady.directClip.arguments.clip,
     });
     const pixels = await renderedDiagramPixelStats(page, previewPng, {
       pageBounds: preview.pageBounds,

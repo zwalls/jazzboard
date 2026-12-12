@@ -1,0 +1,2 @@
+export const INSPECTION_LEASE_RULE =
+  "Check the same validation.activeSelector before and after each screenshot, before expiresAt. Discard stale pixels even if nonblank. On lease loss, repeat the identical request once with unchanged revisions and check the new token and clip. Share one retry with onBlankCapture. Stop on user input, another owner, changed targets, tool errors or a second failure.";
