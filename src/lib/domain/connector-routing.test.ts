@@ -1069,6 +1069,47 @@ describe("connector obstacle preparation preserves routing scope", () => {
     expect(crowded.diagrams["diagram-routing"].memberObjectIds).toHaveLength(8);
   });
 
+  it("skips unrelated geometry only for a fully scoped targeted solve", () => {
+    const left = node("left", 0, 0);
+    const right = node("right", 500, 0);
+    const edge = connector("edge", left.id, right.id, normalizeConnectorRouting({ mode: "auto" }));
+    const doc = room([left, right, edge]);
+    const expected = resolveConnectorRoutes(doc);
+    let reads = 0;
+    doc.objects.outside = { ...node("outside", 200, 0), get rotation() { reads++; return 0; } };
+    expect(resolveAffectedConnectorRoutes(doc, new Set([edge.id]))).toEqual(expected);
+    expect(reads).toBe(0);
+
+    // A public context may later be used for connectors other than these targets.
+    expect(createConnectorRoutingContext(doc, {}, new Set([edge.id])).obstacles.map(({ id }) => id))
+      .toEqual(["left", "outside", "right"]);
+    expect(reads).toBeGreaterThan(0);
+  });
+
+  it("unions overlapping forward scopes but keeps obstacles local to each target", () => {
+    const left = node("left", 0, 0);
+    const right = node("right", 500, 0);
+    const a = node("a", 145, 0);
+    const b = node("b", 315, 0);
+    const outside = node("outside", 260, 0);
+    const straight = normalizeConnectorRouting({ mode: "straight" });
+    const both = connector("both", left.id, right.id, straight);
+    const second = connector("second", left.id, right.id, straight);
+    const global = connector("global", left.id, right.id, straight);
+    const doc = room([left, right, a, b, outside, both, second, global], false);
+    doc.diagrams.first = { ...diagram([a], [both.id]), id: "first" };
+    doc.diagrams.second = { ...diagram([b], [both.id, second.id]), id: "second" };
+    const scoped = resolveAffectedConnectorRoutes(doc, new Set([both.id, second.id]));
+    expect(scoped.both.collisionObjectIds).toEqual(["a", "b"]);
+    expect(scoped.second.collisionObjectIds).toEqual(["b"]);
+
+    const mixed = resolveAffectedConnectorRoutes(doc, new Set([both.id, second.id, global.id]));
+    expect(mixed).toEqual(resolveConnectorRoutes(doc));
+    expect(mixed.global.collisionObjectIds).toEqual(["a", "b", "outside"]);
+    expect(mixed.both).toEqual(scoped.both);
+    expect(mixed.second).toEqual(scoped.second);
+  });
+
   it("retains sorted collision IDs and endpoint exclusions when an allowed map entry is absent", () => {
     const left = node("left", 0, 0);
     const right = node("right", 500, 0);
@@ -1136,6 +1177,9 @@ describe("native Mermaid group boundaries", () => {
 
     expect(passable.collisionObjectIds).toEqual([]);
     expect(titleBlocked.collisionObjectIds).toEqual([title.id]);
+    expect(resolveAffectedConnectorRoutes(
+      room([container, inside, outside, titleAcrossRoute, edge]), new Set([edge.id]),
+    )[edge.id]).toEqual(titleBlocked);
     expect(labeledBoundary.collisionObjectIds).toEqual([container.id]);
   });
 

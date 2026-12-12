@@ -502,22 +502,49 @@ export function createConnectorRoutingContext(
   return buildConnectorRoutingContext(room, options, targetConnectorIds, false);
 }
 
+// A targeted solve only needs obstacles belonging to at least one target's
+// Diagram. An unscoped target may see the entire board, so fall back as a batch.
+function targetObstacleMembers(
+  room: RoutingRoom,
+  targets: ReadonlySet<string>,
+): ReadonlySet<string> | undefined {
+  const scoped = new Set<string>();
+  const members = new Set<string>();
+  for (const diagram of Object.values(room.diagrams ?? {})) {
+    let included = false;
+    for (const id of diagram.connectorIds) {
+      if (!targets.has(id)) continue;
+      scoped.add(id);
+      included = true;
+    }
+    if (included) {
+      for (const id of diagram.memberObjectIds) members.add(id);
+    }
+  }
+  return scoped.size === targets.size ? members : undefined;
+}
+
 function buildConnectorRoutingContext(
   room: RoutingRoom,
   options: ConnectorRoutingOptions,
   targetConnectorIds: ReadonlySet<string> | undefined,
-  scopePortsToTargets: boolean,
+  scopeToTargets: boolean,
+  records: readonly CanvasObject[] = Object.values(room.objects),
 ): ConnectorRoutingContext {
   const normalized = normalizedOptions(options);
-  const obstacles = Object.values(room.objects)
-    .filter((object) => object.kind === "shape" ||
-      (object.kind === "text" && object.semanticRole === "diagram.group_title"))
+  const visible = scopeToTargets && targetConnectorIds
+    ? targetObstacleMembers(room, targetConnectorIds)
+    : undefined;
+  const obstacles = records
+    .filter((object) => (!visible || visible.has(object.id)) && (
+      object.kind === "shape" || (object.kind === "text" && object.semanticRole === "diagram.group_title")
+    ))
     .sort((left, right) => left.id.localeCompare(right.id))
     .map((object) => ({ id: object.id, bounds: objectBounds(object) }));
   const allObstacleIds = new Set(obstacles.map((obstacle) => obstacle.id));
   const obstacleIdsByConnector = new Map<string, ReadonlySet<string>>();
   const diagrams = Object.values(room.diagrams ?? {}).sort((left, right) => left.id.localeCompare(right.id));
-  for (const connector of Object.values(room.objects)) {
+  for (const connector of records) {
     if (connector.kind !== "connector") continue;
     if (targetConnectorIds && !targetConnectorIds.has(connector.id)) continue;
     const diagramObstacleIds = new Set<string>();
@@ -536,11 +563,11 @@ function buildConnectorRoutingContext(
     obstacleIdsByConnector.set(connector.id, allowed);
   }
 
-  const connectors = Object.values(room.objects).filter(
+  const connectors = records.filter(
     (object): object is ConnectorObject => object.kind === "connector",
   );
   const { laneIndexByConnector, laneDirectionByConnector } = connectorLaneIndexes(connectors);
-  const portPositionByEndpointSide = connectorPortPositions(room, connectors, scopePortsToTargets ? targetConnectorIds : undefined);
+  const portPositionByEndpointSide = connectorPortPositions(room, connectors, scopeToTargets ? targetConnectorIds : undefined);
 
   return {
     room,
@@ -1760,8 +1787,9 @@ export function resolveAffectedConnectorRoutes(
         ),
       }
     : options;
-  const context = buildConnectorRoutingContext(room, effectiveOptions, connectorIds, true);
-  const connectors = Object.values(room.objects)
+  const records = Object.values(room.objects);
+  const context = buildConnectorRoutingContext(room, effectiveOptions, connectorIds, true, records);
+  const connectors = records
     .filter((object): object is ConnectorObject => object.kind === "connector")
     .sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id));
   const resolved: ResolvedConnectorRoute[] = [];
