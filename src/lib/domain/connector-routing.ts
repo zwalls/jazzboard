@@ -1277,11 +1277,48 @@ function compareScore(left: readonly number[], right: readonly number[]): number
   return 0;
 }
 
+// A solve appends routes in creation order. Summarize complete runs once and
+// scan the unfinished tail directly; no index outlives the batch or changes
+// the order used by the exact scorers.
+function createRouteWindow(prior: readonly ResolvedConnectorRoute[]) {
+  const blockSize = 32;
+  const blocks: CanvasBounds[] = [];
+  return (points: readonly Point[], padding: number): readonly ResolvedConnectorRoute[] => {
+    if (prior.length < blockSize) return prior;
+    const window = connectorRouteBounds(points, padding);
+    const nearby: ResolvedConnectorRoute[] = [];
+    for (let start = 0; start < prior.length; start += blockSize) {
+      const end = start + blockSize;
+      if (end <= prior.length) {
+        const block = start / blockSize;
+        if (!blocks[block]) {
+          let bounds = prior[start].bounds;
+          for (let i = start + 1; i < end; i++) bounds = unionBounds(bounds, prior[i].bounds);
+          blocks[block] = bounds;
+        }
+        if (!boundsIntersect(blocks[block], window)) continue;
+      }
+      for (let i = start; i < end && i < prior.length; i++) {
+        if (boundsIntersect(prior[i].bounds, window)) nearby.push(prior[i]);
+      }
+    }
+    return nearby;
+  };
+}
+
 /** Resolve one connector against a precomputed context and prior deterministic routes. */
 export function resolveConnectorRoute(
   connector: ConnectorObject,
   context: ConnectorRoutingContext,
   resolvedRoutes: readonly ResolvedConnectorRoute[] = [],
+): ResolvedConnectorRoute {
+  return solveConnectorRoute(connector, context, () => resolvedRoutes);
+}
+
+function solveConnectorRoute(
+  connector: ConnectorObject,
+  context: ConnectorRoutingContext,
+  priorFor: ReturnType<typeof createRouteWindow>,
 ): ResolvedConnectorRoute {
   const sourceRouting = normalizeConnectorRouting(connector.routing);
   const labelMetrics = connectorLabelMetrics(connector.label);
@@ -1332,6 +1369,14 @@ export function resolveConnectorRoute(
     | "labelBounds"
   >) => {
     if (candidates.length >= context.options.maxCandidates) return;
+    // Labels are centered on the sampled path. A shared terminal can
+    // contribute only within laneSpacing (at least 8). Prior bounds include
+    // both the path and its label. Leave a small margin for roundoff.
+    const resolvedRoutes = context.options.resolutionMode === "bounded"
+      ? []
+      : priorFor(input.points, Math.max(
+          context.options.laneSpacing, labelMetrics.width / 2, labelMetrics.height / 2,
+        ) + 1);
     const labelPlacement = solveAutoLabelPlacement(
       connector,
       sourceRouting,
@@ -1595,7 +1640,8 @@ export function resolveConnectorRoutes(
     : options;
   const context = createConnectorRoutingContext(room, effectiveOptions);
   const resolved: ResolvedConnectorRoute[] = [];
-  for (const connector of connectors) resolved.push(resolveConnectorRoute(connector, context, resolved));
+  const priorFor = createRouteWindow(resolved);
+  for (const connector of connectors) resolved.push(solveConnectorRoute(connector, context, priorFor));
   return Object.fromEntries(resolved.map((route) => [route.connectorId, route]));
 }
 
@@ -1719,10 +1765,11 @@ export function resolveAffectedConnectorRoutes(
     .filter((object): object is ConnectorObject => object.kind === "connector")
     .sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id));
   const resolved: ResolvedConnectorRoute[] = [];
+  const priorFor = createRouteWindow(resolved);
   for (const connector of connectors) {
     resolved.push(
       connectorIds.has(connector.id)
-        ? resolveConnectorRoute(connector, context, resolved)
+        ? solveConnectorRoute(connector, context, priorFor)
         : materializePersistedRoute(
             connector,
             room,
