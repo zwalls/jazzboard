@@ -225,11 +225,11 @@ export function computePotentialMoveConnectorIds({
   for (let queueIndex = 0; queueIndex < queue.length; queueIndex += 1) {
     const connectorId = queue[queueIndex]!;
     const sourceOrder = order.get(connectorId) ?? -1;
-    for (const candidate of connectors) {
+    for (let index = sourceOrder + 1; index < connectors.length; index++) {
+      const candidate = connectors[index];
       if (
         affected.has(candidate.id)
         || candidate.routing?.mode !== "auto"
-        || (order.get(candidate.id) ?? -1) <= sourceOrder
         || !connectorScopesOverlap(scopes, connectorId, candidate.id)
       ) {
         continue;
@@ -292,8 +292,8 @@ function readPersistedRoutes(room: ConnectorDependencyRoom): ReadPersistedRoute 
 export function createConnectorDependencyAnalyzer(
   baseline: ConnectorDependencyRoom,
 ): (update: Omit<ConnectorDependencyClosureInput, "baseline">) => Set<string> {
-  const readBaselineRoute = readPersistedRoutes(baseline);
-  return (update) => computeAffectedConnectorClosure({ ...update, baseline }, readBaselineRoute);
+  const baselineGeometry = { route: readPersistedRoutes(baseline), influence: new Map<string, CanvasBounds>() };
+  return (update) => computeAffectedConnectorClosure({ ...update, baseline }, baselineGeometry);
 }
 
 function computeAffectedConnectorClosure(
@@ -303,7 +303,7 @@ function computeAffectedConnectorClosure(
     touchedObjectIds,
     touchedDiagramIds = new Set<string>(),
   }: ConnectorDependencyClosureInput,
-  readBaselineRoute?: ReadPersistedRoute,
+  baselineGeometry?: { route: ReadPersistedRoute; influence: Map<string, CanvasBounds> },
 ): Set<string> {
   const affected = new Set<string>();
   const changedGeometryIds = new Set([...touchedObjectIds].filter((objectId) =>
@@ -332,7 +332,7 @@ function computeAffectedConnectorClosure(
     return affected;
   }
 
-  const baselineRoute = readBaselineRoute ?? readPersistedRoutes(baseline);
+  const baselineRoute = baselineGeometry?.route ?? readPersistedRoutes(baseline);
   // Only obstacle and crossing checks need path geometry. Keep the current
   // cache local to this snapshot, since endpoints can change on every move.
   const currentRoute = readPersistedRoutes(current);
@@ -406,8 +406,10 @@ function computeAffectedConnectorClosure(
       if (afterPair) affectedPairKeys.add(afterPair);
     }
   }
-  for (const connector of currentConnectors) {
-    if (affectedPairKeys.has(connectorPairKey(connector))) affected.add(connector.id);
+  if (affectedPairKeys.size) {
+    for (const connector of currentConnectors) {
+      if (affectedPairKeys.has(connectorPairKey(connector))) affected.add(connector.id);
+    }
   }
 
   // Automatic ports are assigned as a stable cohort for every object side.
@@ -438,37 +440,37 @@ function computeAffectedConnectorClosure(
 
   // Crossing scores are ordered. Only later auto routes whose influence region
   // overlaps a changed route can depend on that changed route.
-  // Every impact tests the same current snapshot. Reuse a candidate's bounds
-  // across queue visits, but never across snapshots or pointer frames.
-  const currentInfluenceBounds = new Map<string, CanvasBounds>();
-  const currentInfluence = (connector: Extract<CanvasObject, { kind: "connector" }>): CanvasBounds => {
-    const cached = currentInfluenceBounds.get(connector.id);
-    if (cached) return cached;
-    const bounds = connectorInfluenceBounds(current, connector, currentRoute(connector.id));
-    currentInfluenceBounds.set(connector.id, bounds);
+  // Each snapshot has its own ordered table. Only the gesture's immutable
+  // baseline can share bounds across frames: persisted pixels and rotated
+  // endpoint extents depend on the connector AND both bound objects.
+  const influences: Array<CanvasBounds | undefined> = [];
+  const sameEndpoint = (id: string | null) => !id || current.objects[id] === baseline.objects[id];
+  const currentInfluence = (index: number): CanvasBounds => {
+    if (influences[index]) return influences[index];
+    const connector = currentConnectors[index];
+    const shared = baselineGeometry && connector === baseline.objects[connector.id]
+      && sameEndpoint(connector.start.objectId) && sameEndpoint(connector.end.objectId)
+      ? baselineGeometry.influence : undefined;
+    const cached = shared?.get(connector.id);
+    const bounds = cached ?? connectorInfluenceBounds(current, connector, currentRoute(connector.id));
+    if (!cached) shared?.set(connector.id, bounds);
+    influences[index] = bounds;
     return bounds;
   };
-  const queue: Array<{
-    connectorId: string;
-    order: number;
-    bounds: CanvasBounds;
-  }> = [];
+  const queue: Array<{ order: number; bounds: CanvasBounds }> = [];
   for (const connectorId of affected) {
     const connector = current.objects[connectorId];
     if (connector?.kind !== "connector") continue;
     const before = baseline.objects[connectorId];
-    const currentBounds = currentInfluence(connector);
+    const index = order.get(connectorId)!;
+    const currentBounds = currentInfluence(index);
     const bounds = before?.kind === "connector"
       ? unionCanvasBounds(
           currentBounds,
           connectorInfluenceBounds(baseline, before, baselineRoute(connectorId)),
         )
       : currentBounds;
-    queue.push({
-      connectorId,
-      order: order.get(connectorId) ?? -1,
-      bounds,
-    });
+    queue.push({ order: index, bounds });
   }
   for (const objectId of touchedObjectIds) {
     const deleted = baseline.objects[objectId];
@@ -478,29 +480,19 @@ function computeAffectedConnectorClosure(
       (connector.createdAt === deleted.createdAt && connector.id.localeCompare(deleted.id) > 0),
     );
     queue.push({
-      connectorId: deleted.id,
       order: (firstLaterIndex < 0 ? currentConnectors.length : firstLaterIndex) - 1,
       bounds: connectorInfluenceBounds(baseline, deleted, baselineRoute(deleted.id)),
     });
   }
   for (let queueIndex = 0; queueIndex < queue.length; queueIndex += 1) {
     const impact = queue[queueIndex];
-    for (const connector of currentConnectors) {
-      if (
-        affected.has(connector.id) ||
-        connector.routing?.mode !== "auto" ||
-        (order.get(connector.id) ?? -1) <= impact.order
-      ) {
-        continue;
-      }
-      const candidateBounds = currentInfluence(connector);
+    for (let index = impact.order + 1; index < currentConnectors.length; index++) {
+      const connector = currentConnectors[index];
+      if (affected.has(connector.id) || connector.routing?.mode !== "auto") continue;
+      const candidateBounds = currentInfluence(index);
       if (!canvasBoundsIntersect(impact.bounds, candidateBounds)) continue;
       affected.add(connector.id);
-      queue.push({
-        connectorId: connector.id,
-        order: order.get(connector.id) ?? -1,
-        bounds: candidateBounds,
-      });
+      queue.push({ order: index, bounds: candidateBounds });
     }
   }
   return affected;

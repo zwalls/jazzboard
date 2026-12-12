@@ -971,6 +971,48 @@ describe("quality routing search preserves visible geometry", () => {
     expect(complete.candidateCount).toBe(1);
   });
 
+  it("matches exhaustive scoring for prior labels, crossing paths and the partial route block", () => {
+    const prior = Array.from({ length: 70 }, (_, i) => {
+      const edge = connector("prior-" + i, "", "", normalizeConnectorRouting({ mode: "straight" }), i);
+      const y = -4000 - i * 100;
+      edge.start = { x: -200, y, objectId: null };
+      edge.end = { x: 400, y, objectId: null };
+      edge.label = "";
+      return edge;
+    });
+    const target = connector("target", "", "", normalizeConnectorRouting({ mode: "auto" }), 100);
+    target.start = { x: -200, y: 0, objectId: null };
+    target.end = { x: 400, y: 0, objectId: null };
+    target.label = "Tall\nmultiline\nlabel\nwith\nsix\nlines";
+    const document = room([...prior, target].reverse(), false);
+    const exhaustive = () => resolveConnectorRoute(
+      target, createConnectorRoutingContext(document),
+      Object.values(materializeConnectorRoutes(room(prior, false))),
+    );
+    const check = () => {
+      const expected = exhaustive();
+      expect(resolveConnectorRoutes(document)[target.id]).toEqual(expected);
+      expect(resolveAffectedConnectorRoutes(document, new Set([target.id]))[target.id]).toEqual(expected);
+      return expected;
+    };
+    const clear = check();
+    for (const index of [0, 31, 32, 63, 69]) {
+      const edge = prior[index];
+      const { start, end } = edge;
+      edge.start = { x: 100, y: 43, objectId: null };
+      edge.end = { x: 130, y: 43, objectId: null };
+      expect(check()).not.toEqual(clear);
+      edge.start = { x: 55, y: -15, objectId: null };
+      edge.end = { x: 55, y: 15, objectId: null };
+      expect(check()).not.toEqual(clear);
+      edge.start = { x: -200, y: 9, objectId: null };
+      edge.end = { x: 400, y: 9, objectId: null };
+      edge.label = "Prior label";
+      expect(check()).not.toEqual(clear);
+      Object.assign(edge, { start, end, label: "" });
+    }
+  });
+
   it("keeps an unlabeled path clear of a prior route's label", () => {
     const prior = connector("prior-labeled", "missing-a", "missing-b", normalizeConnectorRouting({ mode: "straight" }), 1);
     prior.start = { x: 0, y: 0, objectId: null };

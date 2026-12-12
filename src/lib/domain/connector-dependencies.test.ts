@@ -409,6 +409,40 @@ describe("connector dependency closure", () => {
     }
   });
 
+  it("shares untouched influence across drag frames but invalidates either endpoint and the route", () => {
+    const left = node("left", 0, 0);
+    const right = node("right", 500, 0);
+    const a = node("a", 0, 500);
+    const b = node("b", 500, 500);
+    const first = connector("first", left, right);
+    const later = connector("later", a, b, 2);
+    const baseline = room([left, right, a, b, first, later]);
+    const analyze = createConnectorDependencyAnalyzer(baseline);
+    const update = (overrides: Record<string, CanvasObject>) => [...analyze({
+      current: { ...baseline, objects: { ...baseline.objects, first: { ...first, label: "moved" }, ...overrides } },
+      touchedObjectIds: new Set(["first", ...Object.keys(overrides)]),
+    })];
+    const materialize = vi.spyOn(connectorRouting, "materializeConnectorRoute");
+    try {
+      expect(update({})).toEqual(["first"]);
+      expect(update({})).toEqual(["first"]);
+      expect(materialize.mock.calls.filter(([edge]) => edge === later)).toHaveLength(1);
+      for (const endpoint of [a, b]) {
+        expect(update({ [endpoint.id]: { ...endpoint, y: 0 } })).toEqual(["first", "later"]);
+        expect(update({})).toEqual(["first"]);
+      }
+      expect(update({ later: { ...later, label: "changed" } })).toEqual(["first", "later"]);
+      expect(update({})).toEqual(["first"]);
+      const laterCalls = materialize.mock.calls.filter(([edge]) => edge.id === later.id);
+      expect(laterCalls.filter(([edge]) => edge !== later)).toHaveLength(1);
+      for (const id of [a.id, b.id]) {
+        expect(laterCalls.filter(([, snapshot]) => snapshot.objects[id].y === 0)).toHaveLength(1);
+      }
+    } finally {
+      materialize.mockRestore();
+    }
+  });
+
   it("keeps considering the old influence of a changed route for later connectors", () => {
     const left = node("left", 0, 0);
     const right = node("right", 500, 0);
