@@ -194,11 +194,18 @@ export function computePotentialMoveConnectorIds({
   const connectors = Object.values(room.objects)
     .filter((object): object is Extract<CanvasObject, { kind: "connector" }> => object.kind === "connector")
     .sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id));
-  const order = new Map(connectors.map((connector, index) => [connector.id, index]));
   const movedShapeIds = [...movedObjectIds].filter(
     (objectId) => room.objects[objectId]?.kind === "shape",
   );
   const scopes = indexConnectorScopes(room.diagrams);
+  const visibility = new Map<Diagram, boolean>();
+  const seesMovedShape = (diagram: Diagram): boolean => {
+    const cached = visibility.get(diagram);
+    if (cached !== undefined) return cached;
+    const visible = movedShapeIds.some((id) => diagram.memberObjectIds.includes(id));
+    visibility.set(diagram, visible);
+    return visible;
+  };
   const affected = new Set<string>();
 
   for (const connector of connectors) {
@@ -215,16 +222,39 @@ export function computePotentialMoveConnectorIds({
     }
     if (
       connector.routing?.mode === "auto"
-      && movedShapeIds.some((objectId) => connectorSeesObject(scopes, connector.id, objectId))
+      && movedShapeIds.length > 0
+      && (scopes.get(connector.id)?.some(seesMovedShape) ?? true)
     ) {
       affected.add(connector.id);
     }
   }
 
+  if (!affected.size || affected.size === connectors.length) return affected;
   const queue = [...affected];
+  // Direct hits are in creation order. A complete suffix has no later candidates.
+  if (connectors[connectors.length - queue.length]?.id === queue[0]) return affected;
+
+  const order = new Map(connectors.map((connector, index) => [connector.id, index]));
+  const scannedFrom = new Map<string, number>();
+  let boardScannedFrom = Infinity;
   for (let queueIndex = 0; queueIndex < queue.length; queueIndex += 1) {
     const connectorId = queue[queueIndex]!;
     const sourceOrder = order.get(connectorId) ?? -1;
+    // Preserve breadth-first insertion order. A later-discovered bridge may
+    // precede a direct hit, so remember the earliest scan, not just a flag.
+    if (boardScannedFrom <= sourceOrder) continue;
+    const memberships = scopes.get(connectorId);
+    if (!memberships) {
+      boardScannedFrom = sourceOrder;
+    } else {
+      let expanded = false;
+      for (const diagram of memberships) {
+        if ((scannedFrom.get(diagram.id) ?? Infinity) <= sourceOrder) continue;
+        scannedFrom.set(diagram.id, sourceOrder);
+        expanded = true;
+      }
+      if (!expanded) continue;
+    }
     for (let index = sourceOrder + 1; index < connectors.length; index++) {
       const candidate = connectors[index];
       if (
