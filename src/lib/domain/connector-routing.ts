@@ -805,7 +805,8 @@ function expandBounds(bounds: CanvasBounds, padding: number): CanvasBounds {
   };
 }
 
-function segmentIntersectsBounds(start: Point, end: Point, bounds: CanvasBounds): boolean {
+/** @internal Closed segment-to-box clip used by the routing scorers. */
+export function segmentIntersectsBounds(start: Point, end: Point, bounds: CanvasBounds): boolean {
   const minX = bounds.x;
   const minY = bounds.y;
   const maxX = bounds.x + bounds.width;
@@ -814,12 +815,17 @@ function segmentIntersectsBounds(start: Point, end: Point, bounds: CanvasBounds)
   let maximum = 1;
   const dx = end.x - start.x;
   const dy = end.y - start.y;
-  for (const [p, q] of [
-    [-dx, start.x - minX],
-    [dx, maxX - start.x],
-    [-dy, start.y - minY],
-    [dy, maxY - start.y],
-  ] as const) {
+  // Keep the clip order and floating-point comparisons unchanged without
+  // allocating four temporary edge tuples on every path or label check.
+  for (let side = 0; side < 4; side += 1) {
+    let p: number;
+    let q: number;
+    switch (side) {
+      case 0: p = -dx; q = start.x - minX; break;
+      case 1: p = dx; q = maxX - start.x; break;
+      case 2: p = -dy; q = start.y - minY; break;
+      default: p = dy; q = maxY - start.y; break;
+    }
     if (Math.abs(p) <= EPSILON) {
       if (q < 0) return false;
       continue;
