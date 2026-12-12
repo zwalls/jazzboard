@@ -878,7 +878,7 @@ function normalizeMutationRevisions(
   room.stateRevision ??= room.roomRevision;
 
   const beforePlanes = splitRoomState(before);
-  let nextPlanes = splitRoomState(room);
+  const nextPlanes = splitRoomState(room);
   const documentChanged =
     documentContentFingerprint(beforePlanes.document) !==
     documentContentFingerprint(nextPlanes.document);
@@ -900,7 +900,12 @@ function normalizeMutationRevisions(
   room.stateRevision = changed
     ? Math.max((before.stateRevision ?? before.roomRevision) + 1, room.stateRevision)
     : before.stateRevision ?? before.roomRevision;
-  nextPlanes = splitRoomState(room);
+  // The detached plane snapshot already holds the final content. Only the
+  // revision watermarks and timestamp changed after capturing it.
+  nextPlanes.document.roomRevision = room.roomRevision;
+  nextPlanes.document.updatedAt = room.updatedAt;
+  nextPlanes.coordination.roomRevision = room.roomRevision;
+  nextPlanes.coordination.stateRevision = room.stateRevision;
   return {
     room,
     planes: nextPlanes,
