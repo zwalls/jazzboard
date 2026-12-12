@@ -921,6 +921,36 @@ describe("deterministic route geometry", () => {
 
 
 describe("quality routing search preserves visible geometry", () => {
+  it("reevaluates generated labels when the prior route moves despite retaining its ID", () => {
+    const generated = normalizeConnectorRouting({ mode: "auto" });
+    const straight = normalizeConnectorRouting({ mode: "straight" });
+    const source = node("reused-label-source", 0, 0);
+    const target = node("reused-label-target", 600, 0);
+    const edge = connector("reused-label-edge", source.id, target.id, generated, 2);
+
+    const nearby = connector("earlier-label-route", "", "", straight, 1);
+    nearby.start = { objectId: null, x: 100, y: 49 };
+    nearby.end = { objectId: null, x: 600, y: 49 };
+    nearby.label = edge.label;
+    const distant = {
+      ...nearby,
+      start: { ...nearby.start, y: 500 },
+      end: { ...nearby.end, y: 500 },
+    };
+    const crowdedRoom = room([source, target, nearby, edge], false);
+    const clearRoom = room([source, target, distant, edge], false);
+    const crowded = resolveConnectorRoutes(crowdedRoom)[edge.id];
+    const clear = resolveConnectorRoutes(clearRoom)[edge.id];
+
+    expect(crowded.candidateCount).toBeGreaterThan(1);
+    expect(crowded.labelBounds).not.toEqual(clear.labelBounds);
+    expect(clear).toMatchObject({
+      routing: { kind: "straight", labelPosition: 0.5, labelPositionSource: "generated" },
+      candidateCount: 1,
+    });
+    expect(resolveConnectorRoutes(crowdedRoom)[edge.id]).toEqual(crowded);
+  });
+
   it("keeps clean route geometry identical across the 89/90 candidate budget boundary", () => {
     const left = node("budget-left", 0, 0);
     const right = node("budget-right", 500, 0);
