@@ -530,6 +530,7 @@ function buildConnectorRoutingContext(
   targetConnectorIds: ReadonlySet<string> | undefined,
   scopeToTargets: boolean,
   records: readonly CanvasObject[] = Object.values(room.objects),
+  order?: ConnectorOrder,
 ): ConnectorRoutingContext {
   const normalized = normalizedOptions(options);
   const visible = scopeToTargets && targetConnectorIds
@@ -563,10 +564,10 @@ function buildConnectorRoutingContext(
     obstacleIdsByConnector.set(connector.id, allowed);
   }
 
-  const connectors = records.filter(
+  const connectors = order?.connectors ?? records.filter(
     (object): object is ConnectorObject => object.kind === "connector",
   );
-  const { laneIndexByConnector, laneDirectionByConnector } = connectorLaneIndexes(connectors);
+  const { laneIndexByConnector, laneDirectionByConnector } = order?.lanes ?? connectorLaneIndexes(connectors);
   const portPositionByEndpointSide = connectorPortPositions(room, connectors, scopeToTargets ? targetConnectorIds : undefined);
 
   return {
@@ -1776,6 +1777,58 @@ export function resolveAffectedConnectorRoutes(
   options: ConnectorRoutingOptions = {},
   materializePersistedRoute = materializeConnectorRoute,
 ): Record<string, ResolvedConnectorRoute> {
+  return resolveAffectedConnectorBatch(room, connectorIds, options, materializePersistedRoute).routes;
+}
+
+type ConnectorOrder = Readonly<{
+  connectors: readonly ConnectorObject[];
+  ordered: readonly ConnectorObject[];
+  lanes: Readonly<Pick<ConnectorRoutingContext, "laneIndexByConnector" | "laneDirectionByConnector">>;
+}>;
+
+// Only immutable connector records determine creation order and parallel
+// lanes. Moving nodes can still change ports, obstacles and route scores.
+function connectorOrder(records: readonly CanvasObject[], previous?: ConnectorOrder): ConnectorOrder {
+  const connectors = records.filter((object): object is ConnectorObject => object.kind === "connector");
+  if (
+    previous && previous.connectors.length === connectors.length &&
+    connectors.every((connector, i) => previous.connectors[i] === connector)
+  ) return previous;
+  return {
+    connectors,
+    ordered: [...connectors].sort((left, right) =>
+      left.createdAt - right.createdAt || left.id.localeCompare(right.id)),
+    lanes: connectorLaneIndexes(connectors),
+  };
+}
+
+// Only this module can associate a token with a lane map. Unknown tokens are
+// cache misses; the ordinary authoritative resolver never retains an index.
+const ordersByToken = new WeakMap<object, ConnectorOrder>();
+
+/** Reuse the same enumeration for an immutable scene projection and its targeted solve. */
+export function projectAffectedConnectorRoutes(
+  room: RoutingRoom,
+  connectorIds: ReadonlySet<string>,
+  materializePersistedRoute = materializeConnectorRoute,
+  previousToken?: object,
+) {
+  const previous = previousToken && ordersByToken.get(previousToken);
+  const { records, routes, order } = resolveAffectedConnectorBatch(
+    room, connectorIds, {}, materializePersistedRoute, previous,
+  );
+  const token = previousToken && previous === order ? previousToken : Object.freeze({});
+  if (token !== previousToken) ordersByToken.set(token, order);
+  return { records, routes, token };
+}
+
+function resolveAffectedConnectorBatch(
+  room: RoutingRoom,
+  connectorIds: ReadonlySet<string>,
+  options: ConnectorRoutingOptions = {},
+  materializePersistedRoute = materializeConnectorRoute,
+  previous?: ConnectorOrder,
+) {
   const effectiveOptions = options.resolutionMode === undefined &&
     connectorIds.size > CONNECTOR_ROUTING_QUALITY_BATCH_LIMIT
     ? {
@@ -1788,13 +1841,11 @@ export function resolveAffectedConnectorRoutes(
       }
     : options;
   const records = Object.values(room.objects);
-  const context = buildConnectorRoutingContext(room, effectiveOptions, connectorIds, true, records);
-  const connectors = records
-    .filter((object): object is ConnectorObject => object.kind === "connector")
-    .sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id));
+  const order = connectorOrder(records, previous);
+  const context = buildConnectorRoutingContext(room, effectiveOptions, connectorIds, true, records, order);
   const resolved: ResolvedConnectorRoute[] = [];
   const priorFor = createRouteWindow(resolved);
-  for (const connector of connectors) {
+  for (const connector of order.ordered) {
     resolved.push(
       connectorIds.has(connector.id)
         ? solveConnectorRoute(connector, context, priorFor)
@@ -1806,5 +1857,5 @@ export function resolveAffectedConnectorRoutes(
           ),
     );
   }
-  return Object.fromEntries(resolved.map((route) => [route.connectorId, route]));
+  return { records, order, routes: Object.fromEntries(resolved.map((route) => [route.connectorId, route])) };
 }

@@ -373,6 +373,72 @@ describe("shared semantic scene projection", () => {
     }
   });
 
+  it("accepts only opaque projection tokens and preserves the original connector order boundary", () => {
+    const a = shape("a", 0, 100, 1);
+    const b = shape("b", 500, 100, 2);
+    const first = connector("first", a.id, b.id, 3);
+    const second = connector("second", b.id, a.id, 4);
+    const targets = new Set([first.id]);
+    const project = (objects: CanvasObject[], token?: object) =>
+      connectorRouting.projectAffectedConnectorRoutes(room(objects), targets, undefined, token);
+    const foreign = { connectors: [first, second], ordered: [], lanes: {} };
+    const initial = project([a, b, first, second], foreign);
+    expect(initial.token).not.toBe(foreign);
+    expect(Object.keys(initial.token)).toEqual([]);
+    expect(Object.isFrozen(initial.token)).toBe(true);
+    expect(initial.routes.second.laneIndex).toBe(1);
+    initial.records.reverse();
+    const stable = project([{ ...a, y: 80 }, b, first, second], initial.token);
+    expect(stable.token).toBe(initial.token);
+    const reordered = project([{ ...a, y: 80 }, b, second, first], stable.token);
+    expect(reordered.token).not.toBe(stable.token);
+    expect(reordered.routes).toEqual(stable.routes);
+  });
+
+  it("rechecks lane membership for a same-size, same-revision connector replacement and its undo", () => {
+    const a = shape("a", 0, 100, 1);
+    const b = shape("b", 500, 100, 2);
+    const c = shape("c", 400, 400, 3);
+    const first = connector("first", a.id, c.id, 5);
+    const second = connector("second", b.id, a.id, 4);
+    const options = { optimisticConnectorIds: new Set([first.id]) };
+    const original = room([a, b, c, first, second]);
+    const prior = buildSemanticScene(original, options);
+    const rebound = { ...first, end: { ...first.end, objectId: b.id } };
+    const next = room([a, b, c, rebound, second]);
+    const projected = buildSemanticScene(next, options, prior);
+    expect(prior.connectorRoutes.second.laneIndex).toBe(0);
+    expect(projected.connectorRoutes.second.laneIndex).toBe(1);
+    expect(projected).toEqual(buildSemanticScene(next, options));
+    expect(buildSemanticScene(original, options, projected)).toEqual(prior);
+    expect(Object.keys(projected.connectorRoutes)).toEqual([second.id, first.id]);
+  });
+
+  it("uses current diagram membership, obstacles and ports even when the connector order is shared", () => {
+    const a = shape("a", 0, 100, 1);
+    const b = shape("b", 500, 100, 2);
+    const blocker = shape("blocker", 230, 70, 3, 120, 140);
+    const edge = connector("edge", a.id, b.id, 4);
+    const options = { optimisticConnectorIds: new Set([edge.id]) };
+    const all = room([a, b, blocker, edge]);
+    const prior = buildSemanticScene(all, options);
+    const scoped = room([a, b, blocker, edge]);
+    scoped.diagrams.d = {
+      id: "d", title: "Pair", description: "", diagramType: "architecture", category: null, tags: [],
+      memberObjectIds: [a.id, b.id], connectorIds: [edge.id],
+      bounds: { x: 0, y: 0, width: 600, height: 180 },
+      revision: 1, createdAt: 1, updatedAt: 1, createdBy: actor, lastEditedBy: actor,
+    };
+    const projected = buildSemanticScene(scoped, options, prior);
+    expect(projected).toEqual(buildSemanticScene(scoped, options));
+    expect(projected.connectorRoutes.edge.points).not.toEqual(prior.connectorRoutes.edge.points);
+    const moved = room([{ ...a, x: 450, y: 600 }, b, blocker, edge]);
+    const dragged = buildSemanticScene(moved, options, projected);
+    expect(dragged).toEqual(buildSemanticScene(moved, options));
+    expect(dragged.connectorRoutes.edge.start).not.toEqual(projected.connectorRoutes.edge.start);
+    expect(buildSemanticScene(all, options, dragged)).toEqual(prior);
+  });
+
   it("rebuilds an otherwise unchanged persisted route when its lane index changes", () => {
     const a = shape("a", 0, 100, 1);
     const b = shape("b", 500, 100, 2);
