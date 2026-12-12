@@ -1,7 +1,7 @@
 import {
   materializeConnectorRoute,
   materializeConnectorRoutes,
-  resolveAffectedConnectorRoutes,
+  projectAffectedConnectorRoutes,
   type ResolvedConnectorRoute,
 } from "@/lib/domain/connector-routing";
 import type {
@@ -53,6 +53,7 @@ export type SemanticScene = Readonly<{
 // Keep projection provenance with the scene that produced it. A previously
 // resolved route is not a cached persisted route even when its inputs match.
 const optimisticRoutesByScene = new WeakMap<SemanticScene, ReadonlySet<string>>();
+const connectorOrderTokens = new WeakMap<SemanticScene, object>();
 const noOptimisticRoutes: ReadonlySet<string> = new Set();
 
 function materializeSceneRoute(previous?: SemanticScene): typeof materializeConnectorRoute {
@@ -194,13 +195,16 @@ export function buildSemanticScene(
   options: SemanticSceneBuildOptions = {},
   previousScene?: SemanticScene,
 ): SemanticScene {
-  const sortedObjects = Object.values(room.objects).sort(compareObjects);
   const optimisticRouteIds = options.optimisticConnectorIds;
-  // Like object-bound sharing, route reuse relies on immutable scene inputs.
-  const materializeRoute = materializeSceneRoute(previousScene?.roomId === room.id ? previousScene : undefined);
-  const materializedConnectorRoutes = optimisticRouteIds?.size
-    ? resolveAffectedConnectorRoutes(room, optimisticRouteIds, undefined, materializeRoute)
-    : materializeConnectorRoutes(room, undefined, materializeRoute);
+  const previous = previousScene?.roomId === room.id ? previousScene : undefined;
+  const materializeRoute = materializeSceneRoute(previous);
+  const batch = optimisticRouteIds?.size
+    ? projectAffectedConnectorRoutes(
+        room, optimisticRouteIds, materializeRoute, previous && connectorOrderTokens.get(previous),
+      )
+    : undefined;
+  const sortedObjects = (batch?.records ?? Object.values(room.objects)).sort(compareObjects);
+  const materializedConnectorRoutes = batch?.routes ?? materializeConnectorRoutes(room, undefined, materializeRoute);
   const connectorRoutes = Object.fromEntries(
     sortedObjects
       .filter((object) => object.kind === "connector")
@@ -246,6 +250,7 @@ export function buildSemanticScene(
     groupMembers,
     connectorRoutes,
   };
+  if (batch) connectorOrderTokens.set(scene, batch.token);
   optimisticRoutesByScene.set(scene, optimisticRouteIds?.size ? new Set(optimisticRouteIds) : noOptimisticRoutes);
   return scene;
 }
