@@ -342,23 +342,21 @@ function computeAffectedConnectorClosure(
   const changedConnectorInputIds = new Set([...touchedObjectIds].filter((objectId) =>
     connectorRouteInputChanged(baseline.objects[objectId], current.objects[objectId]),
   ));
-  const scopeChangedDiagramIds = new Set(
-    [...touchedDiagramIds].filter((diagramId) => {
-      const before = baseline.diagrams?.[diagramId];
-      const after = current.diagrams?.[diagramId];
-      return (
-        !before ||
-        !after ||
-        !sameIdSet(before.memberObjectIds, after.memberObjectIds) ||
-        !sameIdSet(before.connectorIds, after.connectorIds)
-      );
-    }),
-  );
+  const scopeChangedDiagramIds = [...touchedDiagramIds].filter((diagramId) => {
+    const before = baseline.diagrams?.[diagramId];
+    const after = current.diagrams?.[diagramId];
+    return (
+      !before ||
+      !after ||
+      !sameIdSet(before.memberObjectIds, after.memberObjectIds) ||
+      !sameIdSet(before.connectorIds, after.connectorIds)
+    );
+  });
 
   // Text/style/metadata edits can still update the document and its Diagram
   // revisions, but without any route inputs changing there is no closure to
   // compute and no need to materialize either connector snapshot here.
-  if (!changedGeometryIds.size && !changedConnectorInputIds.size && !scopeChangedDiagramIds.size) {
+  if (!changedGeometryIds.size && !changedConnectorInputIds.size && !scopeChangedDiagramIds.length) {
     return affected;
   }
 
@@ -380,6 +378,30 @@ function computeAffectedConnectorClosure(
     ? indexConnectorScopes(current.diagrams)
     : baselineScopes;
 
+  // Share work only within this update: the next pointer frame may move the
+  // same obstacles to different positions, or change the touched set entirely.
+  const visibleByDiagram = new Map<Diagram, string[]>();
+  const visibleIn = (diagram: Diagram): string[] => {
+    const cached = visibleByDiagram.get(diagram);
+    if (cached) return cached;
+    const visible = changedObstacleIds.filter((id) => diagram.memberObjectIds.includes(id));
+    visibleByDiagram.set(diagram, visible);
+    return visible;
+  };
+  const impacts = new Map<string, CanvasBounds>();
+  const obstacleImpact = (objectId: string): CanvasBounds => {
+    const cached = impacts.get(objectId);
+    if (cached) return cached;
+    const before = baseline.objects[objectId];
+    const after = current.objects[objectId];
+    const bounds = before && after
+      ? unionCanvasBounds(routedObjectBounds(before), routedObjectBounds(after))
+      : routedObjectBounds((before ?? after)!);
+    const impact = expandCanvasBounds(bounds, CONNECTOR_ROUTING_LIMITS.obstaclePadding);
+    impacts.set(objectId, impact);
+    return impact;
+  };
+
   for (const connector of currentConnectors) {
     if (changedConnectorInputIds.has(connector.id)) {
       affected.add(connector.id);
@@ -391,7 +413,7 @@ function computeAffectedConnectorClosure(
       affected.add(connector.id);
     }
     if (connector.routing?.mode !== "auto") continue;
-    if ([...scopeChangedDiagramIds].some((diagramId) =>
+    if (scopeChangedDiagramIds.length && scopeChangedDiagramIds.some((diagramId) =>
       baseline.diagrams?.[diagramId]?.connectorIds.includes(connector.id) ||
       current.diagrams?.[diagramId]?.connectorIds.includes(connector.id),
     )) {
@@ -399,24 +421,25 @@ function computeAffectedConnectorClosure(
       continue;
     }
     if (!baselineScopes || !currentScopes) continue;
-    for (const objectId of changedObstacleIds) {
+    // Only the common single-Diagram case can use one prefiltered list.
+    // Preserve the union of old and new visibility for all other edits.
+    const memberships = baselineScopes === currentScopes ? baselineScopes.get(connector.id) : undefined;
+    const diagram = memberships?.length === 1 ? memberships[0] : undefined;
+    for (const objectId of diagram ? visibleIn(diagram) : changedObstacleIds) {
       if (
+        !diagram &&
         !connectorSeesObject(baselineScopes, connector.id, objectId) &&
-        !connectorSeesObject(currentScopes, connector.id, objectId)
+        (currentScopes === baselineScopes || !connectorSeesObject(currentScopes, connector.id, objectId))
       ) {
         continue;
       }
       const routeBounds = currentRoute(connector.id)?.bounds;
       if (!routeBounds) break;
-      const before = baseline.objects[objectId];
-      const after = current.objects[objectId];
-      const impactBounds = before && after
-        ? unionCanvasBounds(routedObjectBounds(before), routedObjectBounds(after))
-        : routedObjectBounds((before ?? after)!);
+      const impact = obstacleImpact(objectId);
       const priorRouteBounds = baselineRoute(connector.id)?.bounds ?? routeBounds;
       if (
-        canvasBoundsIntersect(priorRouteBounds, expandCanvasBounds(impactBounds, CONNECTOR_ROUTING_LIMITS.obstaclePadding)) ||
-        canvasBoundsIntersect(routeBounds, expandCanvasBounds(impactBounds, CONNECTOR_ROUTING_LIMITS.obstaclePadding))
+        canvasBoundsIntersect(priorRouteBounds, impact) ||
+        canvasBoundsIntersect(routeBounds, impact)
       ) {
         affected.add(connector.id);
         break;

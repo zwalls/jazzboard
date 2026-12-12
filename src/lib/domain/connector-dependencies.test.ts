@@ -332,6 +332,58 @@ describe("connector dependency closure", () => {
     })).toEqual(new Set(["edge"]));
   });
 
+  it("shares scoped obstacle work within a frame and recomputes it on the return trip", () => {
+    const left = node("left", 0, 0);
+    const right = node("right", 500, 0);
+    const obstacle = node("obstacle", 240, 400);
+    const outside = node("outside", 320, 400);
+    const edges = Array.from({ length: 12 }, (_, i) => connector(`edge-${i}`, left, right, i));
+    const ids = edges.map(({ id }) => id);
+    const scope = diagram("shared", [], ids);
+    const members = vi.fn(() => [left.id, right.id, obstacle.id]);
+    Object.defineProperty(scope, "memberObjectIds", { get: members });
+    const baseline = room([left, right, obstacle, outside, ...edges], [scope]);
+    const analyze = createConnectorDependencyAnalyzer(baseline);
+    const angle = vi.fn(() => Math.PI / 6);
+    const frame = (moved: ShapeObject, y: number) => {
+      members.mockClear();
+      angle.mockClear();
+      const next = { ...moved, y, get rotation() { return angle(); } };
+      const current = { ...baseline, objects: { ...baseline.objects, [moved.id]: next } };
+      const affected = [...analyze({ current, touchedObjectIds: new Set([moved.id]) })];
+      expect(members).toHaveBeenCalledTimes(1);
+      return affected;
+    };
+
+    expect(frame(obstacle, 300)).toEqual([]);
+    const reads = angle.mock.calls.length;
+    expect(reads).toBeGreaterThan(0);
+    expect(reads).toBeLessThan(edges.length);
+    expect(frame(obstacle, 0)).toEqual(ids);
+    expect(frame(outside, 0)).toEqual([]);
+    expect(angle).not.toHaveBeenCalled();
+    expect(frame(obstacle, 300)).toEqual([]);
+    expect(frame(obstacle, 0)).toEqual(ids);
+  });
+
+  it("honors every membership and unscoped route without disturbing creation order", () => {
+    const left = node("left", 0, 0);
+    const right = node("right", 500, 0);
+    const obstacle = node("obstacle", 240, 300);
+    const hidden = connector("hidden", left, right, 1);
+    const shared = connector("shared", left, right, 2);
+    const global = connector("global", left, right, 3);
+    const visible = connector("visible", left, right, 4);
+    const baseline = room([left, right, obstacle, visible, global, shared, hidden], [
+      diagram("first", [left.id, right.id], [hidden.id, shared.id]),
+      diagram("second", [obstacle.id], [shared.id, visible.id]),
+    ]);
+    const current = { ...baseline, objects: { ...baseline.objects, obstacle: { ...obstacle, y: 10 } } };
+    expect([...computeAffectedConnectorIds({
+      baseline, current, touchedObjectIds: new Set([obstacle.id]),
+    })]).toEqual(["shared", "global", "visible"]);
+  });
+
   it("uses both geometry snapshots' forward scopes when Diagram membership changes", () => {
     const left = node("left", 0, 0);
     const right = node("right", 500, 0);
