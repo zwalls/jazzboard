@@ -1680,6 +1680,179 @@ describe("useRoom request ordering", () => {
     expect(draftReads).toBeGreaterThanOrEqual(1);
   });
 
+  it("anchors the first room fallback to the outage grace, not the next fixed interval phase", async () => {
+    let reads = 0;
+    mocks.apiRequest.mockImplementation((url: string) => {
+      if (url.endsWith("/drafts")) return Promise.resolve({ ok: true, drafts: [], serverTime: Date.now() });
+      reads += 1;
+      return Promise.resolve({ ok: true, room: room("room-a", reads, ["participant-a"]) });
+    });
+    renderHook(() => useRoom("room-a"));
+    const status = realtimeFor("room-a").onStatusChange;
+    act(() => status?.("connected"));
+    await act(async () => vi.advanceTimersByTimeAsync(5_169));
+    expect(reads).toBe(1);
+
+    act(() => status?.("reconnecting"));
+    await act(async () => vi.advanceTimersByTimeAsync(4_999));
+    act(() => status?.("reconnecting"));
+    expect(reads).toBe(1);
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(reads).toBe(2);
+    await act(async () => vi.advanceTimersByTimeAsync(4_999));
+    expect(reads).toBe(2);
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(reads).toBe(3);
+
+    act(() => status?.("connected"));
+    await act(async () => vi.advanceTimersByTimeAsync(15_000));
+    expect(reads).toBe(3);
+  });
+
+  it("gives a recently completed manual read a full cadence before a fallback read", async () => {
+    let reads = 0;
+    mocks.apiRequest.mockImplementation((url: string) => {
+      if (url.endsWith("/drafts")) return Promise.resolve({ ok: true, drafts: [], serverTime: Date.now() });
+      reads += 1;
+      return Promise.resolve({ ok: true, room: room("room-a", reads, ["participant-a"]) });
+    });
+    const { result } = renderHook(() => useRoom("room-a"));
+    const status = realtimeFor("room-a").onStatusChange;
+    act(() => status?.("connected"));
+    await act(async () => vi.advanceTimersByTimeAsync(5_169));
+    act(() => status?.("reconnecting"));
+    await act(async () => vi.advanceTimersByTimeAsync(4_900));
+    await act(async () => { await result.current.refresh(); });
+    await act(async () => vi.advanceTimersByTimeAsync(4_999));
+    expect(reads).toBe(2);
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(reads).toBe(3);
+  });
+
+  it("recovers independently of a manual room read still pending beyond one cadence", async () => {
+    let reads = 0;
+    mocks.apiRequest.mockImplementation((url: string) => {
+      if (url.endsWith("/drafts")) return Promise.resolve({ ok: true, drafts: [], serverTime: Date.now() });
+      reads += 1;
+      if (reads === 2) return new Promise(() => {});
+      return Promise.resolve({ ok: true, room: room("room-a", reads, ["participant-a"]) });
+    });
+    const { result } = renderHook(() => useRoom("room-a"));
+    const status = realtimeFor("room-a").onStatusChange;
+    act(() => status?.("connected"));
+    await act(async () => vi.advanceTimersByTimeAsync(5_169));
+    act(() => { void result.current.refresh(); });
+    act(() => status?.("reconnecting"));
+    await act(async () => vi.advanceTimersByTimeAsync(4_999));
+    expect(reads).toBe(2);
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(reads).toBe(3);
+    await act(async () => vi.advanceTimersByTimeAsync(5_000));
+    expect(reads).toBe(4);
+    expect(result.current.room?.roomRevision).toBe(4);
+  });
+
+  it("reanchors the live fallback interval at a sustained-outage event read start", async () => {
+    const starts: string[] = [];
+    const setInterval = globalThis.setInterval;
+    let withinCadence = false;
+    const clock = vi.spyOn(window, "setInterval").mockImplementation((handler, delay) => {
+      if (delay !== 5_000) return setInterval(handler, delay);
+      return setInterval(() => {
+        withinCadence = true;
+        try {
+          handler(undefined);
+        } finally {
+          withinCadence = false;
+        }
+      }, delay);
+    });
+    mocks.apiRequest.mockImplementation((url: string) => {
+      if (url.endsWith("/drafts")) return Promise.resolve({ ok: true, drafts: [], serverTime: Date.now() });
+      starts.push(withinCadence ? "interval" : "other");
+      return Promise.resolve({ ok: true, room: room("room-a", starts.length, ["participant-a"]) });
+    });
+    try {
+      renderHook(() => useRoom("room-a"));
+      const realtime = realtimeFor("room-a");
+      act(() => realtime.onStatusChange?.("connected"));
+      await act(async () => vi.advanceTimersByTimeAsync(5_169));
+      act(() => realtime.onStatusChange?.("reconnecting"));
+      await act(async () => vi.advanceTimersByTimeAsync(5_680));
+      expect(starts).toEqual(["other", "other"]);
+      await act(async () => realtime.onEvent(compactEvent(3), { cursor: "3-0", replay: false }));
+      expect(starts).toEqual(["other", "other", "other"]);
+      await act(async () => vi.advanceTimersByTimeAsync(4_999));
+      expect(starts).toEqual(["other", "other", "other"]);
+      await act(async () => vi.advanceTimersByTimeAsync(1));
+      expect(starts).toEqual(["other", "other", "other", "interval"]);
+      act(() => realtime.onStatusChange?.("connected"));
+      await act(async () => vi.advanceTimersByTimeAsync(10_000));
+      expect(starts).toEqual(["other", "other", "other", "interval"]);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("does not retain the grace wake in a hidden tab or double the foreground read", async () => {
+    let reads = 0;
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    mocks.apiRequest.mockImplementation((url: string) => {
+      if (url.endsWith("/drafts")) return Promise.resolve({ ok: true, drafts: [], serverTime: Date.now() });
+      reads += 1;
+      return Promise.resolve({ ok: true, room: room("room-a", reads, ["participant-a"]) });
+    });
+    const { unmount } = renderHook(() => useRoom("room-a"));
+    try {
+      const status = realtimeFor("room-a").onStatusChange;
+      act(() => status?.("connected"));
+      await act(async () => vi.advanceTimersByTimeAsync(5_169));
+      act(() => status?.("reconnecting"));
+      await act(async () => vi.advanceTimersByTimeAsync(4_900));
+      visibility.mockReturnValue("hidden");
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      await act(async () => vi.advanceTimersByTimeAsync(15_000));
+      expect(reads).toBe(1);
+
+      visibility.mockReturnValue("visible");
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+        await vi.advanceTimersByTimeAsync(4_999);
+      });
+      expect(reads).toBe(2);
+      await act(async () => vi.advanceTimersByTimeAsync(1));
+      expect(reads).toBe(3);
+      unmount();
+      await act(async () => vi.advanceTimersByTimeAsync(15_000));
+      expect(reads).toBe(3);
+    } finally {
+      visibility.mockRestore();
+    }
+  });
+
+  it("cannot wake a stale fallback generation after changing rooms", async () => {
+    const reads: string[] = [];
+    mocks.apiRequest.mockImplementation((url: string) => {
+      if (url.endsWith("/drafts")) return Promise.resolve({ ok: true, drafts: [], serverTime: Date.now() });
+      const id = url.split("/").at(-1)!;
+      reads.push(id);
+      return Promise.resolve({ ok: true, room: room(id, 1, ["participant-a"]) });
+    });
+    const { rerender } = renderHook(({ id }) => useRoom(id), { initialProps: { id: "room-a" } });
+    const oldStatus = realtimeFor("room-a").onStatusChange;
+    act(() => oldStatus?.("connected"));
+    await act(async () => vi.advanceTimersByTimeAsync(5_169));
+    act(() => oldStatus?.("reconnecting"));
+    await act(async () => vi.advanceTimersByTimeAsync(4_999));
+    expect(reads).toEqual(["room-a"]);
+
+    rerender({ id: "room-b" });
+    act(() => realtimeFor("room-b").onStatusChange?.("connected"));
+    act(() => oldStatus?.("reconnecting"));
+    await act(async () => vi.advanceTimersByTimeAsync(12_000));
+    expect(reads).toEqual(["room-a", "room-b"]);
+  });
+
   it("polls idle drafts slowly but preserves the active-draft fallback cadence", async () => {
     let roomReads = 0;
     let draftReads = 0;
