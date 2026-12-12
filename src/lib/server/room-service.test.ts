@@ -127,6 +127,46 @@ describe("room service authorization", () => {
     await expect(readAuthorizedRoom(room.id, "p_spectator")).resolves.toEqual(expected);
   });
 
+  it.each(["no-op", "awareness", "document"] as const)(
+    "persists detached planes with aligned revisions after a %s transaction",
+    async (kind) => {
+      const { store, room } = await seededRoom();
+      await runCanvasCommand({
+        roomId: room.id, participantId: "p_owner", actorKind: "human",
+        command: createTextCommand("note"),
+      });
+      const before = await readAuthorizedRoom(room.id, "p_owner");
+      const now = before.updatedAt + 100;
+      vi.setSystemTime(now);
+
+      const returned = await store.transact(room.id, (current) => {
+        if (kind === "document") {
+          const note = current.objects.note;
+          if (note.kind !== "text") throw new Error("Expected a text note");
+          note.content = "Saved edit";
+        } else if (kind === "awareness") {
+          current.participants.p_owner.human.cursor = { x: 11, y: 22 };
+        }
+        return { room: current, result: current };
+      });
+      const expected = structuredClone(returned);
+      expect(expected.roomRevision).toBe(before.roomRevision + Number(kind === "document"));
+      expect(expected.stateRevision).toBe((before.stateRevision ?? before.roomRevision) + Number(kind !== "no-op"));
+      expect(expected.updatedAt).toBe(kind === "document" ? now : before.updatedAt);
+      expect(expected.objects.note).toMatchObject({
+        kind: "text", content: kind === "document" ? "Saved edit" : "note",
+      });
+      expect(expected.participants.p_owner.human.cursor)
+        .toEqual(kind === "awareness" ? { x: 11, y: 22 } : null);
+
+      returned.objects.note.createdBy.displayName = "Edited after commit";
+      returned.objects.note.diagramIds.push("unpersisted membership");
+      returned.participants.p_owner.human.cursor = { x: 200, y: 400 };
+      returned.title = "Unpersisted title";
+      await expect(readAuthorizedRoom(room.id, "p_spectator")).resolves.toEqual(expected);
+    },
+  );
+
   it("renames a room as a durable participant mutation without touching awareness", async () => {
     const { store, room } = await seededRoom();
     const before = await store.getRoom(room.id);
