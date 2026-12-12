@@ -107,6 +107,11 @@ type DraftRefreshState = {
   queued: boolean;
 };
 
+type RoomReadMark = {
+  visit: RoomVisit;
+  startedAt: number;
+};
+
 const REALTIME_FALLBACK_GRACE_MS = 5_000;
 const ROOM_FALLBACK_POLL_MS = 5_000;
 const ACTIVE_DRAFT_FALLBACK_POLL_MS = 2_000;
@@ -192,6 +197,9 @@ export function useRoom(roomId: string) {
   const roomVisitRef = useRef<RoomVisit | null>(roomVisit);
   const roomVisitStartedAtRef = useRef<{ visit: RoomVisit; startedAt: number } | null>(null);
   const refreshGenerationRef = useRef(0);
+  const roomReadMarkRef = useRef<RoomReadMark | null>(null);
+  const onRoomReadStartRef = useRef<((mark: RoomReadMark) => void) | null>(null);
+  const scheduleRealtimeFallbackRef = useRef<((unavailableSince: number | null) => void) | null>(null);
   const channelRef = useRef<BroadcastChannel | null>(null);
   const realtimeUnavailableSinceRef = useRef<number | null>(null);
   const authoritativeRefreshFailedAtRef = useRef<number | null>(null);
@@ -712,7 +720,13 @@ export function useRoom(roomId: string) {
     const requestVisit = roomVisit;
     const requestGeneration = ++refreshGenerationRef.current;
     try {
-      const response = await apiRequest<RoomResponse>(`/api/rooms/${roomId}`);
+      const request = apiRequest<RoomResponse>(`/api/rooms/${roomId}`);
+      if (requestVisit === roomVisitRef.current) {
+        const mark = { visit: requestVisit, startedAt: performance.now() };
+        roomReadMarkRef.current = mark;
+        onRoomReadStartRef.current?.(mark);
+      }
+      const response = await request;
       const matchesActiveRoom =
         requestVisit === roomVisitRef.current &&
         response.room.id === requestRoomId;
@@ -898,7 +912,7 @@ export function useRoom(roomId: string) {
         Date.now() - unavailableSince >= REALTIME_FALLBACK_GRACE_MS
       );
     };
-    const roomFallbackPollingActive = () => {
+    const roomRepairPollingActive = () => {
       const failedAt = authoritativeRefreshFailedAtRef.current;
       const eventRefresh = eventRefreshRef.current;
       // A live socket can outrun both bounded event reads. Keep paced recovery
@@ -909,11 +923,111 @@ export function useRoom(roomId: string) {
         !eventRefresh.running &&
         eventRefresh.targetRevision !== null &&
         (roomRef.current === null || roomStateRevision(roomRef.current) < eventRefresh.targetRevision);
-      return hasUnreadEvent || realtimeFallbackPollingActive() || (
+      return hasUnreadEvent || (
         failedAt !== null &&
         Date.now() - failedAt >= REALTIME_FALLBACK_GRACE_MS
       );
     };
+    let realtimeWake: number | null = null;
+    let realtimePoll: number | null = null;
+    let wakeGeneration = 0;
+    let reanchorOnIndependentRead: ((mark: RoomReadMark) => void) | null = null;
+    const onRoomReadStart = (mark: RoomReadMark) => reanchorOnIndependentRead?.(mark);
+    const recentRoomReadDelay = () => {
+      const read = roomReadMarkRef.current;
+      return read?.visit === roomVisit
+        ? Math.max(0, read.startedAt + ROOM_FALLBACK_POLL_MS - performance.now())
+        : 0;
+    };
+    const scheduleRealtimeFallback = (unavailableSince: number | null) => {
+      const generation = ++wakeGeneration;
+      if (realtimeWake !== null) window.clearTimeout(realtimeWake);
+      if (realtimePoll !== null) window.clearInterval(realtimePoll);
+      realtimeWake = null;
+      realtimePoll = null;
+      reanchorOnIndependentRead = null;
+      if (unavailableSince === null || document.visibilityState === "hidden") return;
+
+      let lastScheduledRead: RoomReadMark | null = null;
+      let cadenceStarted = false;
+      let startingScheduledRead = false;
+      const currentOutage = () => (
+        !cancelled &&
+        generation === wakeGeneration &&
+        roomVisitRef.current === roomVisit &&
+        realtimeUnavailableSinceRef.current === unavailableSince &&
+        document.visibilityState !== "hidden"
+      );
+      const runScheduledRead = () => {
+        const before = roomReadMarkRef.current;
+        startingScheduledRead = true;
+        try {
+          runAutomaticRefresh();
+        } finally {
+          startingScheduledRead = false;
+        }
+        const after = roomReadMarkRef.current;
+        if (after === before) return false;
+        lastScheduledRead = after;
+        return true;
+      };
+      const startInterval = () => {
+        if (realtimeWake !== null) window.clearTimeout(realtimeWake);
+        if (realtimePoll !== null) window.clearInterval(realtimePoll);
+        realtimeWake = null;
+        cadenceStarted = true;
+        realtimePoll = window.setInterval(pollOutage, ROOM_FALLBACK_POLL_MS);
+      };
+      const waitForRead = (delay: number) => {
+        if (realtimePoll !== null) window.clearInterval(realtimePoll);
+        realtimePoll = null;
+        realtimeWake = window.setTimeout(
+          wake,
+          Math.ceil(Math.min(delay, ROOM_FALLBACK_POLL_MS)),
+        );
+      };
+      const wake = () => {
+        if (!currentOutage()) return;
+        realtimeWake = null;
+        const delay = Math.max(
+          unavailableSince + REALTIME_FALLBACK_GRACE_MS - Date.now(),
+          recentRoomReadDelay(),
+        );
+        if (delay > 0) {
+          waitForRead(delay);
+          return;
+        }
+        runScheduledRead();
+        startInterval();
+      };
+      const pollOutage = () => {
+        if (!currentOutage()) return;
+        const due = recentRoomReadDelay();
+        // Native interval timestamps can differ from the monotonic fetch mark
+        // by a fraction of a millisecond even with no intervening reads.
+        const ownTick = lastScheduledRead !== null && lastScheduledRead === roomReadMarkRef.current;
+        if (due > (ownTick ? 1 : 0)) {
+          // Contending independent reads get one cadence to settle, not a lock.
+          waitForRead(due);
+          return;
+        }
+        // Anchor subsequent ticks to actual reads, not a delayed timer's old phase.
+        if (runScheduledRead()) startInterval();
+      };
+      // Once fallback started, an independent read sets the next deadline as
+      // soon as it starts, regardless of when or whether it returns.
+      reanchorOnIndependentRead = (mark) => {
+        if (cadenceStarted && !startingScheduledRead && mark.visit === roomVisit &&
+          currentOutage() && realtimeFallbackPollingActive()) {
+          startInterval();
+        }
+      };
+      waitForRead(Math.max(0, unavailableSince + REALTIME_FALLBACK_GRACE_MS - Date.now()));
+    };
+    onRoomReadStartRef.current = onRoomReadStart;
+    scheduleRealtimeFallbackRef.current = scheduleRealtimeFallback;
+    scheduleRealtimeFallback(realtimeUnavailableSinceRef.current);
+
     const channel = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel(`jazzboard:${roomId}`);
     channelRef.current = channel;
     channel?.addEventListener("message", () => {
@@ -931,10 +1045,13 @@ export function useRoom(roomId: string) {
       }
     }, ACTIVE_DRAFT_FALLBACK_POLL_MS);
     const poll = window.setInterval(() => {
-      if (
-        document.visibilityState !== "hidden" &&
-        roomFallbackPollingActive()
-      ) {
+      if (document.visibilityState === "hidden") return;
+      if (realtimeFallbackPollingActive()) {
+        if ((roomRepairPollingActive() || (realtimeWake === null && realtimePoll === null)) &&
+          recentRoomReadDelay() === 0) {
+          runAutomaticRefresh();
+        }
+      } else if (roomRepairPollingActive()) {
         runAutomaticRefresh();
       }
     }, ROOM_FALLBACK_POLL_MS);
@@ -969,18 +1086,29 @@ export function useRoom(roomId: string) {
       if (changed) publishDraftState();
     }, 1_000);
     const onVisibilityChange = () => {
-      if (document.visibilityState === "hidden") return;
+      if (document.visibilityState === "hidden") {
+        scheduleRealtimeFallback(null);
+        return;
+      }
       if (connectionRef.current === "live") {
         realtimeRef.current?.requestSync();
         runDraftRefresh();
       } else {
         runAutomaticRefresh();
         runDraftRefresh();
+        scheduleRealtimeFallback(realtimeUnavailableSinceRef.current);
       }
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       cancelled = true;
+      scheduleRealtimeFallback(null);
+      if (onRoomReadStartRef.current === onRoomReadStart) {
+        onRoomReadStartRef.current = null;
+      }
+      if (scheduleRealtimeFallbackRef.current === scheduleRealtimeFallback) {
+        scheduleRealtimeFallbackRef.current = null;
+      }
       window.clearTimeout(initialRefresh);
       window.clearTimeout(initialDraftRefresh);
       window.clearInterval(poll);
@@ -990,7 +1118,7 @@ export function useRoom(roomId: string) {
       channel?.close();
       channelRef.current = null;
     };
-  }, [publishDraftState, refresh, requestDraftRefresh, roomId]);
+  }, [publishDraftState, refresh, requestDraftRefresh, roomId, roomVisit]);
 
   useEffect(() => {
     const connectionVisit = roomVisit;
@@ -1044,11 +1172,14 @@ export function useRoom(roomId: string) {
         refreshGenerationRef.current += 1;
         if (status === "connected") {
           realtimeUnavailableSinceRef.current = null;
+          scheduleRealtimeFallbackRef.current?.(null);
           setConnection("live");
           return;
         }
         if (realtimeUnavailableSinceRef.current === null) {
-          realtimeUnavailableSinceRef.current = Date.now();
+          const unavailableSince = Date.now();
+          realtimeUnavailableSinceRef.current = unavailableSince;
+          scheduleRealtimeFallbackRef.current?.(unavailableSince);
         }
         if (status === "unavailable" || status === "closed") setConnection("polling");
         else setConnection(roomRef.current ? "polling" : "connecting");
