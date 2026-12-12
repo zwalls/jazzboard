@@ -1042,6 +1042,55 @@ test.describe("first-party semantic participant canvas", () => {
     }
   });
 
+  test("waits for an in-flight scoped image before returning its WebMCP screenshot clip", async ({ page }) => {
+    const host = await createRoomViaApi(page.request, "Ivy Image", "Image readiness");
+    await installWebMcpShim(page);
+    await page.goto(`/room/${encodeURIComponent(host.room.id)}`);
+    await expectSemanticParticipant(page);
+    await expect.poll(() => webMcpToolNames(page)).toContain("render_canvas_preview");
+
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    await page.route((url) => url.pathname === `/api/rooms/${host.room.id}/assets`, async (route) => {
+      if (route.request().resourceType() === "image") await held;
+      await route.continue();
+    });
+    try {
+      const [chooser] = await Promise.all([
+        page.waitForEvent("filechooser"),
+        page.getByRole("button", { name: "Image tool" }).click(),
+      ]);
+      await chooser.setFiles({ name: "marker.png", mimeType: "image/png", buffer: TINY_PNG });
+      const dialog = page.getByRole("dialog", { name: "Add an accessible image" });
+      await dialog.getByLabel("Image description").fill("Delayed marker");
+      await dialog.getByRole("button", { name: "Add to canvas" }).click();
+      const marker = async () => Object.values((await getRoom(page.request, host.room.id)).room.objects)
+        .find((object) => object.kind === "image");
+      await expect.poll(marker, { timeout: 20_000 }).toBeDefined();
+      const { id: objectId, revision: expectedRevision } = (await marker())!;
+      await expect(semanticObject(page, objectId).locator("image")).toBeVisible();
+      let completed = false;
+      const pending = callWebMcpTool<{ screenshotClip: PreviewPageBounds }>(page, "render_canvas_preview", {
+        scope: { kind: "objects", targets: [{ objectId, expectedRevision }] },
+        padding: 24,
+      }).finally(() => { completed = true; });
+      await Promise.race([
+        page.locator("[data-canvas-inspection-token]").waitFor({ state: "attached" }),
+        pending.then(successData),
+      ]);
+      await page.evaluate(async () => {
+        for (let i = 0; i < 4; i++) await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      });
+      expect(completed).toBe(false);
+      release();
+      const preview = successData(await pending);
+      const previewPng = await page.screenshot({ clip: preview.screenshotClip });
+      expect(await sourceColorPixels(page, previewPng)).toBeGreaterThan(0);
+    } finally {
+      release();
+    }
+  });
+
   test("creates, analyzes, renders, and pixel-checks a dense diagram through page WebMCP", async ({ page }) => {
     test.setTimeout(120_000);
     const host = await createRoomViaApi(page.request, "Dara Diagram", "Dense WebMCP visual-quality acceptance");

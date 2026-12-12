@@ -597,6 +597,7 @@ function ImagePrimitive({
           width={object.width}
           height={object.height}
           preserveAspectRatio="xMidYMid meet"
+          onLoad={(event) => { event.currentTarget.dataset.canvasImageLoaded = "true"; }}
           onError={onError}
         />
       )}

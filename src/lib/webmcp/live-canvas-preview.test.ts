@@ -245,6 +245,121 @@ describe("presentLiveCanvasPreview", () => {
     await Promise.resolve();
   }
 
+  function imageInspection() {
+    const canvas = runtime();
+    const element = canvasElement();
+    const controller = new AbortController();
+    const setCleanInspection = vi.fn();
+    const currentRoom = room({
+      ...object(), kind: "image", url: "/marker.png", assetId: null, alt: "marker",
+      mimeType: "image/png", sourceUrl: null, locked: false,
+    });
+    element.innerHTML = `<svg>
+      <g data-object-kind="image" data-object-id="object-a"><image href="/marker.png"/></g>
+      <g data-object-kind="image" data-object-id="unrelated"><image href="/ignored.png"/></g>
+    </svg>`;
+    const image = element.querySelector("image")!;
+    const presentation = presentLiveCanvasPreview(
+      host(canvas, element, { getRoom: () => currentRoom, setCleanInspection }),
+      inspectionArtifact(),
+      controller.signal,
+    );
+    return { presentation, canvas, controller, element, image, currentRoom, setCleanInspection };
+  }
+
+  it("waits for the scoped image and a subsequent paint, ignoring unrelated images", async () => {
+    const { presentation, image } = imageInspection();
+    await paintTwice();
+    expect(frames).toHaveLength(1);
+    image.dataset.canvasImageLoaded = "true";
+    image.setAttribute("href", "/old.png");
+    await paintTwice();
+    expect(frames).toHaveLength(1);
+    image.setAttribute("href", "/marker.png");
+    frames.shift()?.(performance.now());
+    await Promise.resolve();
+    expect(frames).toHaveLength(1);
+    frames.shift()?.(performance.now());
+    await expect(presentation).resolves.toMatchObject({ validation: { status: "valid_until_invalidated" } });
+  });
+
+  it("rejects a fallback image rather than reporting the placeholder ready", async () => {
+    const { presentation, image, setCleanInspection } = imageInspection();
+    image.outerHTML = '<g class="semantic-canvas-object__image-fallback"></g>';
+    await paintTwice();
+    await expect(presentation).rejects.toMatchObject({ code: "PREVIEW_IMAGE_UNAVAILABLE" });
+    expect(setCleanInspection).toHaveBeenLastCalledWith(null);
+  });
+
+  it("times out and restores the camera even if paint stops while the image is pending", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { presentation, canvas, element } = imageInspection();
+      await paintTwice();
+      const rejected = expect(presentation).rejects.toMatchObject({ code: "PREVIEW_PRESENTATION_TIMEOUT" });
+      await vi.advanceTimersByTimeAsync(2_501);
+      await rejected;
+      expect(element.dataset.canvasInspectionToken).toBeUndefined();
+      expect(canvas.zoomToBounds).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds even the first frame and releases preparation ownership on disposal", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const first = imageInspection();
+      const rejected = expect(first.presentation).rejects.toMatchObject({ code: "PREVIEW_PRESENTATION_TIMEOUT" });
+      await vi.advanceTimersByTimeAsync(2_501);
+      await rejected;
+      const second = imageInspection();
+      disposeLiveCanvasPreviews();
+      expect(second.element.dataset.canvasInspectionToken).toBeUndefined();
+      await expect(second.presentation).rejects.toMatchObject({ name: "AbortError" });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["pointerdown", "wheel", "keydown"])("yields the camera on %s during image load", async (type) => {
+    const { presentation, element, canvas, setCleanInspection } = imageInspection();
+    await paintTwice();
+    const input = new Event(type, { cancelable: true });
+    expect(window.dispatchEvent(input)).toBe(true);
+    await expect(presentation).rejects.toMatchObject({ name: "AbortError" });
+    expect(input.defaultPrevented).toBe(false);
+    expect(element.dataset.canvasInspectionToken).toBeUndefined();
+    expect(setCleanInspection).toHaveBeenLastCalledWith(null);
+    expect(canvas.zoomToBounds).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels a pending image inspection and rechecks its exact revision", async () => {
+    const first = imageInspection();
+    await paintTwice();
+    first.controller.abort();
+    await expect(first.presentation).rejects.toMatchObject({ name: "AbortError" });
+    expect(first.element.dataset.canvasInspectionToken).toBeUndefined();
+    frames = [];
+    const second = imageInspection();
+    await paintTwice();
+    second.currentRoom.objects["object-a"] = object(4);
+    await paintTwice();
+    await expect(second.presentation).rejects.toMatchObject({ code: "PREVIEW_SCOPE_CHANGED_DURING_PRESENTATION" });
+  });
+
+  it("does not restore an old camera over a replacement inspection", async () => {
+    const { presentation, canvas, element, setCleanInspection } = imageInspection();
+    await paintTwice();
+    element.dataset.canvasInspectionToken = "new-inspection";
+    await paintTwice();
+    await expect(presentation).rejects.toMatchObject({ code: "PREVIEW_PRESENTER_UNAVAILABLE" });
+    expect(element.dataset.canvasInspectionToken).toBe("new-inspection");
+    expect(setCleanInspection).not.toHaveBeenCalledWith(null);
+    expect(canvas.zoomToBounds).toHaveBeenCalledTimes(1);
+  });
+
   it("combines a non-zero canvas client offset with viewport-local scope coordinates", async () => {
     const canvas = runtime();
     const element = canvasElement();
