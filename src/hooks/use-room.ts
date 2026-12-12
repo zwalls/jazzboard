@@ -10,6 +10,9 @@ import {
   type SetStateAction,
 } from "react";
 
+import { captureLeaseDocument, restoreLeaseRoom } from "@/lib/client/lease-document-receipt";
+import { LEASE_DOCUMENT_CAPTURE_HEADER, type LeaseRoomEnvelope } from "@/lib/realtime/lease-document-receipt";
+
 import type {
   ActorKind,
   CanvasCommand,
@@ -1215,29 +1218,45 @@ export function useRoom(roomId: string) {
   const lease = useCallback(
     async (leaseAction: LeaseAction, actorKind: ActorKind = "human") => {
       const endpoint = actorKind === "agent" ? "agent/leases" : "leases";
-      const response = await apiRequest<RoomResponse & { lease: ObjectLease | null }>(
+      const capture = actorKind === "human" && roomVisitRef.current === roomVisit
+        ? captureLeaseDocument(roomRef.current, roomId)
+        : null;
+      const response = await apiRequest<LeaseRoomEnvelope & { lease: ObjectLease | null }>(
         `/api/rooms/${roomId}/${endpoint}`,
-        { method: "POST", body: JSON.stringify(leaseAction) },
+        {
+          method: "POST",
+          body: JSON.stringify(leaseAction),
+          ...(capture ? { headers: { [LEASE_DOCUMENT_CAPTURE_HEADER]: capture.proof } } : {}),
+        },
       );
-      acceptRoom(response.room);
+      const room = restoreLeaseRoom(response, capture);
+      acceptRoom(room);
       announceChange();
-      return { lease: response.lease, room: response.room };
+      return { lease: response.lease, room };
     },
-    [acceptRoom, announceChange, roomId],
+    [acceptRoom, announceChange, roomId, roomVisit],
   );
 
   const leaseMany = useCallback(
     async (leaseAction: LeaseBatchAction, actorKind: ActorKind = "human") => {
       const endpoint = actorKind === "agent" ? "agent/leases" : "leases";
-      const response = await apiRequest<RoomResponse & { leases: ObjectLease[] }>(
+      const capture = actorKind === "human" && roomVisitRef.current === roomVisit
+        ? captureLeaseDocument(roomRef.current, roomId)
+        : null;
+      const response = await apiRequest<LeaseRoomEnvelope & { leases: ObjectLease[] }>(
         `/api/rooms/${roomId}/${endpoint}`,
-        { method: "POST", body: JSON.stringify(leaseAction) },
+        {
+          method: "POST",
+          body: JSON.stringify(leaseAction),
+          ...(capture ? { headers: { [LEASE_DOCUMENT_CAPTURE_HEADER]: capture.proof } } : {}),
+        },
       );
-      acceptRoom(response.room);
+      const room = restoreLeaseRoom(response, capture);
+      acceptRoom(room);
       announceChange();
-      return { leases: response.leases, room: response.room };
+      return { leases: response.leases, room };
     },
-    [acceptRoom, announceChange, roomId],
+    [acceptRoom, announceChange, roomId, roomVisit],
   );
 
   const presence = useCallback(
