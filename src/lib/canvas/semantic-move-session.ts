@@ -1,6 +1,7 @@
 import {
   createConnectorDependencyAnalyzer,
   computePotentialMoveConnectorIds,
+  type ConnectorDependencyRoom,
 } from "@/lib/domain/connector-dependencies";
 import {
   normalizeConnectorRouting,
@@ -8,6 +9,7 @@ import {
 } from "@/lib/domain/connector-routing";
 import type {
   CanvasObject,
+  ConnectorEndpoint,
   CreateCanvasObject,
   NodeMetadata,
   NodeMetadataInput,
@@ -162,7 +164,7 @@ type ResolvedCohort = {
 
 type InternalSession = {
   snapshot: SemanticMoveSession;
-  baseline: RoomState;
+  baseline: ConnectorDependencyRoom;
   analyzeConnectorDependencies: ReturnType<typeof createConnectorDependencyAnalyzer>;
   baseDrafts: ReadonlyMap<string, CreateCanvasObject>;
   translatedConnectorDrafts: ReadonlyMap<string, CreateCanvasObject>;
@@ -201,8 +203,53 @@ function freezeSelectionReport(
   });
 }
 
+function copyEndpoint(endpoint: ConnectorEndpoint): ConnectorEndpoint {
+  return endpoint.normalizedAnchor
+    ? { ...endpoint, normalizedAnchor: { ...endpoint.normalizedAnchor } }
+    : { ...endpoint };
+}
+
+// A gesture owns its geometry and drafts, not presence, leases or review history.
+// Copy the nested canvas fields too: callers may mutate their room between frames.
+function captureMoveBaseline(room: ConnectorDependencyRoom): ConnectorDependencyRoom {
+  const objects: ConnectorDependencyRoom["objects"] = Object.create(null);
+  for (const id of Object.keys(room.objects)) {
+    const object = { ...room.objects[id] };
+    object.createdBy = { ...object.createdBy };
+    object.lastEditedBy = { ...object.lastEditedBy };
+    object.diagramIds = object.diagramIds.slice();
+    if (object.kind === "connector") {
+      object.start = copyEndpoint(object.start);
+      object.end = copyEndpoint(object.end);
+      if (object.routing) {
+        object.routing = { ...object.routing };
+        if (object.routing.waypoints) {
+          object.routing.waypoints = object.routing.waypoints.map((point) => ({ ...point }));
+        }
+      }
+    } else if (object.kind === "shape" && object.nodeMetadata) {
+      object.nodeMetadata = { ...object.nodeMetadata };
+    } else if (object.kind === "draw") {
+      object.points = object.points.map((point) => ({ ...point }));
+    } else if (object.kind === "path") {
+      object.start = { ...object.start };
+      object.segments = object.segments.map((segment) => {
+        const copy = { ...segment, to: { ...segment.to } };
+        if (copy.kind === "quadratic") copy.control = { ...copy.control };
+        if (copy.kind === "cubic") {
+          copy.control1 = { ...copy.control1 };
+          copy.control2 = { ...copy.control2 };
+        }
+        return copy;
+      });
+    }
+    objects[id] = object;
+  }
+  return { objects, diagrams: structuredClone(room.diagrams) };
+}
+
 function resolveCohort(
-  room: RoomState,
+  room: ConnectorDependencyRoom,
   selectedObjectIds: readonly string[],
   selectedGroupIds: readonly string[],
 ): ResolvedCohort {
@@ -433,7 +480,7 @@ function sameStrings(left: readonly string[], right: readonly string[]): boolean
   return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
-function proposedRoom(internal: InternalSession): RoomState {
+function proposedRoom(internal: InternalSession): ConnectorDependencyRoom {
   const objects = { ...internal.baseline.objects };
   for (const member of internal.snapshot.cohort) {
     const object = objects[member.objectId];
@@ -536,7 +583,7 @@ export class SemanticMoveSessionEngine {
     const superseded = this.active
       ? this.finishCurrent("pointer-cancel", EMPTY_EVENTS)
       : null;
-    const baseline = structuredClone(input.room);
+    const baseline = captureMoveBaseline(input.room);
     const resolved = resolveCohort(baseline, selectedObjectIds, selectedGroupIds);
     if (!resolved.objects.length) {
       this.nextFence += 1;
@@ -588,8 +635,8 @@ export class SemanticMoveSessionEngine {
     const snapshot = freezeSession({
       token,
       gestureId: sessionId,
-      roomId: baseline.id,
-      baseRoomRevision: baseline.roomRevision,
+      roomId: input.room.id,
+      baseRoomRevision: input.room.roomRevision,
       selectedObjectIds: Object.freeze(selectedObjectIds),
       selectedGroupIds: Object.freeze(selectedGroupIds),
       resolvedGroupIds: Object.freeze(resolved.resolvedGroupIds),

@@ -232,6 +232,68 @@ describe("SemanticMoveSessionEngine", () => {
     });
   });
 
+  it("isolates drafts and authored connector geometry from caller mutations between frames", () => {
+    const left = shape("left", 10, 20, 1, "pair");
+    left.nodeType = "decision";
+    left.nodeMetadata = { kind: "decision", status: "proposed", owner: "A", resolution: null, resolvedAt: null };
+    const right = shape("right", 310, 220, 1, "pair");
+    const edge = authoredConnector("edge", "left", "right");
+    edge.start.normalizedAnchor = { x: 1, y: 0.5 };
+    const stroke: CanvasObject = {
+      ...base("stroke", 0, 0), kind: "draw", color: "black", size: "s",
+      points: [{ x: 0, y: 0 }, { x: 10, y: 15 }],
+    };
+    const path: CanvasObject = {
+      ...base("path", 100, 20), kind: "path", start: { x: 0, y: 0 },
+      segments: [
+        { kind: "line", to: { x: 0.2, y: 0.5 } },
+        { kind: "quadratic", control: { x: 0.4, y: 0.2 }, to: { x: 0.5, y: 0.6 } },
+        { kind: "cubic", control1: { x: 0.7, y: 0 }, control2: { x: 0.8, y: 0.3 }, to: { x: 1, y: 1 } },
+      ],
+      closed: false, fill: "none", stroke: "blue", strokeWidth: 2, opacity: 1,
+      lineCap: "round", lineJoin: "round", fillRule: "nonzero",
+    };
+    const source = room([left, right, edge, stroke, path]);
+    const engine = new SemanticMoveSessionEngine();
+    const control = new SemanticMoveSessionEngine();
+    const selected = ["left", "stroke", "path"];
+    const { session: { token } } = begin(engine, source, selected);
+    const expected = begin(control, structuredClone(source), selected);
+
+    left.nodeMetadata.owner = "B";
+    edge.start.normalizedAnchor.x = 0;
+    edge.end.objectId = null;
+    edge.routing!.waypoints![0].y = 500;
+    stroke.points[0].x = 35;
+    path.start.y = 1;
+    for (const segment of path.segments) {
+      segment.to.y = 0;
+      if (segment.kind === "quadratic") segment.control.x = 0;
+      if (segment.kind === "cubic") {
+        segment.control1.x = 0;
+        segment.control2.x = 0;
+      }
+    }
+    const pointer = { x: 65, y: 45 };
+    expect(engine.updatePointer(token, pointer)).toStrictEqual(control.updatePointer(expected.session.token, pointer));
+    edge.routing!.waypoints!.pop();
+    const end = { x: 80, y: 30 };
+    expect(engine.finish(token, end)).toStrictEqual(control.finish(expected.session.token, end));
+  });
+
+  it("keeps unrelated collaboration state out of the move snapshot", () => {
+    const source = room([shape("node", 10, 20)]);
+    for (const field of ["participants", "leases", "reviewProposals"]) {
+      Object.defineProperty(source, field, {
+        enumerable: true,
+        get() { throw new Error(`Move should not inspect ${field}`); },
+      });
+    }
+    const engine = new SemanticMoveSessionEngine();
+    const { session } = begin(engine, source, ["node"]);
+    expect(engine.finish(session.token, { x: 65, y: 45 }).status).toBe("finished");
+  });
+
   it("protects an explicitly grouped connector at begin while drafts translate nodes only", () => {
     const left = shape("left", 10, 20, 1, "pair");
     const right = shape("right", 310, 220, 1, "pair");
