@@ -199,6 +199,57 @@ describe("connector dependency closure", () => {
     })]).toEqual(["global", "global-dependent"]);
   });
 
+  it("checks moved shape visibility once per Diagram, including negative results", () => {
+    const left = node("left", 0, 0);
+    const right = node("right", 500, 0);
+    const obstacle = node("obstacle", 250, 300);
+    const edges = Array.from({ length: 40 }, (_, i) => connector(`edge-${i}`, left, right, i));
+    const insideIds = edges.slice(0, 20).map(({ id }) => id);
+    const inside = diagram("inside", [], insideIds);
+    const outside = diagram("outside", [], edges.slice(20).map(({ id }) => id));
+    const visible = vi.fn(() => [obstacle.id]);
+    const hidden = vi.fn(() => [left.id, right.id]);
+    Object.defineProperty(inside, "memberObjectIds", { get: visible });
+    Object.defineProperty(outside, "memberObjectIds", { get: hidden });
+
+    expect([...computePotentialMoveConnectorIds({
+      room: room([left, right, obstacle, ...edges], [inside, outside]),
+      movedObjectIds: new Set([obstacle.id]),
+    })]).toEqual(insideIds);
+    expect(visible).toHaveBeenCalledTimes(1);
+    expect(hidden).toHaveBeenCalledTimes(1);
+  });
+
+  it("reopens a previously scanned scope for an earlier bridge in stable lease order", () => {
+    const left = node("left", 0, 0);
+    const right = node("right", 500, 0);
+    const ids = ["seed", "bridge", "middle", "direct", "later", "disjoint", "global", "tail"];
+    const edges = ids.map((id, i) => connector(id, left, right, i));
+    const state = room([left, right, ...edges], [
+      diagram("a", [], ["seed", "bridge"]),
+      diagram("b", [], ["bridge", "middle", "direct", "later"]),
+      diagram("c", [], ["disjoint", "tail"]),
+    ]);
+
+    expect([...computePotentialMoveConnectorIds({
+      room: state, movedObjectIds: new Set(), explicitConnectorIds: new Set(["direct", "seed"]),
+    })]).toEqual(["seed", "direct", "bridge", "global", "later", "middle", "tail"]);
+  });
+
+  it("reopens the board-wide suffix if an unscoped dependency predates a direct hit", () => {
+    const left = node("left", 0, 0);
+    const right = node("right", 500, 0);
+    const edges = ["seed", "global", "middle", "direct", "later"].map((id, i) => connector(id, left, right, i));
+    const state = room([left, right, ...edges], [
+      diagram("a", [], ["seed"]),
+      diagram("b", [], ["middle", "later"]),
+    ]);
+
+    expect([...computePotentialMoveConnectorIds({
+      room: state, movedObjectIds: new Set(), explicitConnectorIds: new Set(["seed", "direct"]),
+    })]).toEqual(["seed", "direct", "global", "later", "middle"]);
+  });
+
   it("includes a connector bound to a moved object for optimistic protection and leasing", () => {
     const left = node("left", 0, 0);
     const right = node("right", 400, 0);
