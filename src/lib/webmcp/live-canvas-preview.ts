@@ -6,7 +6,7 @@ import type {
   CanvasPresentationArtifact,
   CanvasPreviewPresentation,
 } from "./canvas-preview";
-import { CanvasPreviewError } from "./preview-contract";
+import { CANVAS_PREVIEW_LIMITS, CanvasPreviewError } from "./preview-contract";
 
 const LIVE_CANVAS_CLIP_TTL_MS = 60_000;
 const CLEAN_INSPECTION_CLIP_TTL_MS = 60_000;
@@ -146,7 +146,7 @@ function assertLiveScopeIsExact(
   host: LiveCanvasPreviewHost,
   runtime: CanvasRuntime,
   artifact: CanvasPresentationArtifact,
-): void {
+): ReadonlyMap<string, string> {
   const room = host.getRoom();
   if (!room) {
     throw new CanvasPreviewError(
@@ -199,6 +199,7 @@ function assertLiveScopeIsExact(
     ...(source.objectIncarnations ?? []),
     ...(source.visualContributorIncarnations ?? []),
   ].map((item) => [item.objectId, item]));
+  const images = new Map<string, string>();
   for (const expected of expectedObjects.values()) {
     const draftObject = draftObjects.get(expected.objectId);
     const current = draftObject ?? room.objects[expected.objectId];
@@ -226,7 +227,27 @@ function assertLiveScopeIsExact(
         },
       );
     }
+    if (current.kind === "image") images.set(current.id, current.url);
   }
+  return images;
+}
+
+// An SVG image can have exact geometry while the authorized response is still
+// in flight. Observe only this scope's mounted elements; never fetch a second copy.
+function scopedImagesLoaded(canvas: HTMLElement, images: ReadonlyMap<string, string>): boolean {
+  const pending = new Set(images.keys());
+  for (const group of canvas.querySelectorAll<SVGGElement>('[data-object-kind="image"]')) {
+    const id = group.dataset.objectId;
+    if (!id || !pending.has(id)) continue;
+    if (group.querySelector(".semantic-canvas-object__image-fallback")) {
+      throw new CanvasPreviewError("PREVIEW_IMAGE_UNAVAILABLE", "A scoped image failed to load.");
+    }
+    const image = group.querySelector("image");
+    if (image?.dataset.canvasImageLoaded === "true" && image.getAttribute("href") === images.get(id)) {
+      pending.delete(id);
+    }
+  }
+  return pending.size === 0;
 }
 
 function installInspectionLease(input: {
@@ -235,12 +256,12 @@ function installInspectionLease(input: {
   previewId: string;
   previousViewport: Viewport;
   runtime: CanvasRuntime;
-  ttlMs: number;
-}): ActiveInspectionLease {
-  leasesByCanvas.get(input.canvasElement)?.cleanup();
+  preparation: AbortController;
+}) {
   const inspectionRoot = input.canvasElement.closest<HTMLElement>("[data-jazzboard-room]");
-  const initialGeometry = inspectionGeometry(input.canvasElement);
+  let prepared = false;
   let active = true;
+  let interrupted = false;
   const cleanupCallbacks: Array<() => void> = [];
   const lease: ActiveInspectionLease = {
     canvasElement: input.canvasElement,
@@ -248,15 +269,18 @@ function installInspectionLease(input: {
     cleanup() {
       if (!active) return;
       active = false;
+      if (!prepared) input.preparation.abort();
       for (const cleanup of cleanupCallbacks.splice(0)) cleanup();
-      if (input.canvasElement.dataset.canvasInspectionToken === input.previewId) {
+      const ownsCamera = input.canvasElement.dataset.canvasInspectionToken === input.previewId;
+      if (ownsCamera) {
         delete input.canvasElement.dataset.canvasInspectionToken;
       }
       if (inspectionRoot?.dataset.cleanCanvasInspectionToken === input.previewId) {
         delete inspectionRoot.dataset.cleanCanvasInspectionToken;
       }
-      input.host.setCleanInspection?.(null);
+      if (ownsCamera) input.host.setCleanInspection?.(null);
       if (
+        ownsCamera && !interrupted && !input.host.isCameraFollowActive() &&
         input.host.getCanvasRuntime() === input.runtime &&
         input.host.getCanvasElement() === input.canvasElement
       ) restoreViewport(input.runtime, input.previousViewport);
@@ -266,10 +290,30 @@ function installInspectionLease(input: {
       activeLeases.delete(lease);
     },
   };
-  const timeout = window.setTimeout(() => lease.cleanup(), input.ttlMs);
-  cleanupCallbacks.push(() => window.clearTimeout(timeout));
-  cleanupCallbacks.push(input.runtime.onDocumentChange(() => lease.cleanup()));
-  const invalidate = () => lease.cleanup();
+  // User input owns the camera even if the first paint or image is still pending.
+  const invalidate = () => {
+    interrupted = !prepared;
+    lease.cleanup();
+  };
+  for (const eventName of ["pointerdown", "wheel", "keydown"] as const) {
+    window.addEventListener(eventName, invalidate, { capture: true, passive: true, once: true });
+    cleanupCallbacks.push(() => window.removeEventListener(eventName, invalidate, { capture: true }));
+  }
+  leasesByCanvas.set(input.canvasElement, lease);
+  activeLeases.add(lease);
+
+  function activate(ttlMs: number) {
+    prepared = true;
+    const timeout = window.setTimeout(() => lease.cleanup(), ttlMs);
+    cleanupCallbacks.push(() => window.clearTimeout(timeout));
+    cleanupCallbacks.push(input.runtime.onDocumentChange(() => lease.cleanup()));
+    watchInspectionGeometry(lease, cleanupCallbacks);
+  }
+  return { activate, cleanup: lease.cleanup };
+}
+
+function watchInspectionGeometry(lease: ActiveInspectionLease, cleanupCallbacks: Array<() => void>) {
+  const initialGeometry = inspectionGeometry(lease.canvasElement);
   let firstGeometryFrame: number | null = null;
   let secondGeometryFrame: number | null = null;
   const cancelGeometryCheck = () => {
@@ -289,16 +333,12 @@ function installInspectionLease(input: {
       firstGeometryFrame = null;
       secondGeometryFrame = window.requestAnimationFrame(() => {
         secondGeometryFrame = null;
-        if (inspectionGeometryChanged(initialGeometry, inspectionGeometry(input.canvasElement))) {
+        if (inspectionGeometryChanged(initialGeometry, inspectionGeometry(lease.canvasElement))) {
           lease.cleanup();
         }
       });
     });
   };
-  for (const eventName of ["pointerdown", "wheel", "keydown"] as const) {
-    window.addEventListener(eventName, invalidate, { capture: true, once: true });
-    cleanupCallbacks.push(() => window.removeEventListener(eventName, invalidate, { capture: true }));
-  }
   for (const eventName of ["resize", "scroll"] as const) {
     window.addEventListener(eventName, invalidateIfGeometryChanged, { capture: true });
     cleanupCallbacks.push(() => window.removeEventListener(eventName, invalidateIfGeometryChanged, { capture: true }));
@@ -314,13 +354,9 @@ function installInspectionLease(input: {
   }
   if (typeof ResizeObserver !== "undefined") {
     const observer = new ResizeObserver(() => invalidateIfGeometryChanged());
-    observer.observe(input.canvasElement);
+    observer.observe(lease.canvasElement);
     cleanupCallbacks.push(() => observer.disconnect());
   }
-  if (inspectionRoot) inspectionRoot.dataset.cleanCanvasInspectionToken = input.previewId;
-  leasesByCanvas.set(input.canvasElement, lease);
-  activeLeases.add(lease);
-  return lease;
 }
 
 /** Clears every short-lived clean presentation owned by this browser tab. */
@@ -437,12 +473,19 @@ export async function presentLiveCanvasPreview(
       Math.floor((Math.min(canvasRect.width, canvasRect.height) - 64) / 2),
     ),
   );
+  leasesByCanvas.get(canvasElement)?.cleanup();
   const previousViewport = runtime.getViewport();
   const previewId = createPreviewId();
   const inspectionRoot = canvasElement.closest<HTMLElement>("[data-jazzboard-room]");
-  let cleanInspectionApplied = false;
+  const preparation = new AbortController();
+  const cancel = () => preparation.abort();
+  signal.addEventListener("abort", cancel, { once: true });
+  const timeout = window.setTimeout(() => preparation.abort(new CanvasPreviewError(
+    "PREVIEW_PRESENTATION_TIMEOUT",
+    "The scoped canvas did not finish painting in time.",
+  )), CANVAS_PREVIEW_LIMITS.projectionTimeoutMs);
+  const lease = installInspectionLease({ canvasElement, host, previewId, previousViewport, runtime, preparation });
   try {
-    leasesByCanvas.get(canvasElement)?.cleanup();
     canvasElement.dataset.canvasInspectionToken = previewId;
     if (inspectionRoot) inspectionRoot.dataset.cleanCanvasInspectionToken = previewId;
     if (artifact.metadata.source.kind === "draft") {
@@ -453,7 +496,6 @@ export async function presentLiveCanvasPreview(
     } else {
       host.setCleanInspection?.(previewId);
     }
-    cleanInspectionApplied = true;
     runtime.zoomToBounds(renderedBounds, {
       inset,
       durationMs: 0,
@@ -461,23 +503,33 @@ export async function presentLiveCanvasPreview(
       publishPresence: false,
     });
 
-    // React commits the camera transform on the next paint. A second frame
-    // makes the returned coordinates safe for an immediate browser screenshot.
-    await nextPaint(signal);
-    await nextPaint(signal);
-    if (host.getCanvasRuntime() !== runtime || host.getCanvasElement() !== canvasElement) {
-      throw new CanvasPreviewError(
-        "PREVIEW_PRESENTER_UNAVAILABLE",
-        "The live canvas changed while the inspection region was being framed.",
-      );
+    // The camera transform needs two frames. Scoped SVG resources can arrive
+    // later: require them to stay loaded across a paint before returning a clip.
+    await nextPaint(preparation.signal);
+    await nextPaint(preparation.signal);
+    let loadedBeforePaint = false;
+    while (true) {
+      if (preparation.signal.aborted) throw abortError();
+      if (host.getCanvasRuntime() !== runtime || host.getCanvasElement() !== canvasElement ||
+        canvasElement.dataset.canvasInspectionToken !== previewId) {
+        throw new CanvasPreviewError(
+          "PREVIEW_PRESENTER_UNAVAILABLE",
+          "The live canvas changed while the inspection region was being framed.",
+        );
+      }
+      if (host.isCameraFollowActive()) {
+        throw new CanvasPreviewError(
+          "PREVIEW_CAMERA_FOLLOW_ACTIVE",
+          "Follow or Spotlight became active while the live canvas was being framed.",
+        );
+      }
+      const images = assertLiveScopeIsExact(host, runtime, artifact);
+      if (!images.size) break;
+      const loaded = scopedImagesLoaded(canvasElement, images);
+      if (loaded && loadedBeforePaint) break;
+      loadedBeforePaint = loaded;
+      await nextPaint(preparation.signal);
     }
-    if (host.isCameraFollowActive()) {
-      throw new CanvasPreviewError(
-        "PREVIEW_CAMERA_FOLLOW_ACTIVE",
-        "Follow or Spotlight became active while the live canvas was being framed.",
-      );
-    }
-    assertLiveScopeIsExact(host, runtime, artifact);
 
     const now = host.now ?? Date.now;
     const clip = liveCanvasClip(runtime, canvasElement, renderedBounds);
@@ -489,7 +541,7 @@ export async function presentLiveCanvasPreview(
         )
       : Number.POSITIVE_INFINITY;
     const ttlMs = Math.min(baseTtlMs, Math.max(1, draftExpiry - now()));
-    installInspectionLease({ canvasElement, host, previewId, previousViewport, runtime, ttlMs });
+    lease.activate(ttlMs);
     return {
       previewId,
       clip,
@@ -501,16 +553,11 @@ export async function presentLiveCanvasPreview(
       },
     };
   } catch (error) {
-    if (cleanInspectionApplied && canvasElement.dataset.canvasInspectionToken === previewId) {
-      delete canvasElement.dataset.canvasInspectionToken;
-      host.setCleanInspection?.(null);
-    }
-    if (inspectionRoot?.dataset.cleanCanvasInspectionToken === previewId) {
-      delete inspectionRoot.dataset.cleanCanvasInspectionToken;
-    }
-    if (host.getCanvasRuntime() === runtime && host.getCanvasElement() === canvasElement) {
-      restoreViewport(runtime, previousViewport);
-    }
+    lease.cleanup();
+    if (preparation.signal.reason instanceof CanvasPreviewError) throw preparation.signal.reason;
     throw error;
+  } finally {
+    window.clearTimeout(timeout);
+    signal.removeEventListener("abort", cancel);
   }
 }

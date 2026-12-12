@@ -10,6 +10,7 @@ import {
 } from "@/lib/canvas/semantic-visual-style";
 import { CONNECTOR_ROUTING_LIMITS } from "@/lib/domain/connector-routing";
 import { VECTOR_PATH_LIMITS } from "@/lib/domain/vector-path";
+import { INSPECTION_LEASE_RULE } from "./inspection-guidance";
 
 import type {
   JazzboardToolFailure,
@@ -526,6 +527,7 @@ const INSPECTION_BUNDLE = {
     "Read the exact current scope and requested intent.",
     "Run deterministic checks where they are relevant; treat findings as facts, not design commands.",
     "Frame the exact revision with inspect_canvas_scope when registered.",
+    INSPECTION_LEASE_RULE,
     "While validation is active, execute pixelCaptureProtocol.copyReady.cleanViewport. Inspect inspectionPixels as a stable clean canvas, judging the exact inspectionRegion first and surrounding pixels as authorized composition context. Never substitute an ordinary unclean or invalidated viewport.",
     "If the first clean capture is blank despite visible semantic targets, execute pixelCaptureProtocol.onBlankCapture exactly once: reframe the exact scope, immediately capture the newly returned cleanViewport, and inspect it. Only a second blank or unavailable clean capture is terminal.",
     "Inspect the cropped pixels against the visual contract and identify defects by stable object ID.",
@@ -586,7 +588,7 @@ const INSPECTION_BUNDLE = {
         "An artifact was added to an existing board and final relative scale or integration needs judgment.",
     },
     pixelCapture:
-      "Execute pixelCaptureProtocol.copyReady.cleanViewport while validation.activeSelector exists; inspect inspectionPixels, the exact inspectionRegion, and surrounding authorized clean-canvas context. If the clean capture is unexpectedly blank, execute onBlankCapture once and inspect the newly returned clean viewport before reporting unavailable. The JSON result alone and an ordinary unclean or invalidated viewport are not visual QA.",
+      "Follow pixelCaptureProtocol.leaseCheck before and after pixelCaptureProtocol.copyReady.cleanViewport; inspect inspectionPixels, the exact inspectionRegion, and surrounding authorized clean-canvas context. If the clean capture is unexpectedly blank, execute onBlankCapture once and inspect the newly returned clean viewport before reporting unavailable. The JSON result alone and an ordinary unclean or invalidated viewport are not visual QA.",
   },
 } as const;
 

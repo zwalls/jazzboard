@@ -1099,6 +1099,7 @@ describe("render_canvas_preview WebMCP tool", () => {
       schemaVersion: 1,
       executeBeforeExpiresAt: 70_000,
       validationSelector: '[data-canvas-inspection-token="preview-1"]',
+      leaseCheck: expect.stringMatching(/same validation.activeSelector before and after.*Discard stale.*unchanged revisions/),
       capture: {
         action: "browser_screenshot",
         arguments: { fullPage: false },

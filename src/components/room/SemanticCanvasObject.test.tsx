@@ -520,6 +520,9 @@ describe("SemanticCanvasObject", () => {
     const image = container.querySelector("image")!;
 
     expect(image).toHaveAttribute("href", object.url);
+    expect(image).not.toHaveAttribute("data-canvas-image-loaded");
+    fireEvent.load(image);
+    expect(image).toHaveAttribute("data-canvas-image-loaded", "true");
     fireEvent.error(image);
     expect(container.querySelector("image")).toBeNull();
     expect(container.querySelector(".semantic-canvas-object__image-fallback")).not.toBeNull();

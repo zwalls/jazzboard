@@ -297,7 +297,7 @@ describe("agent-readable content", () => {
   });
 
   it("documents authoritative connector routing and visual verification", () => {
-    expect(AGENT_DOC_VERSION).toBe("1.45.0");
+    expect(AGENT_DOC_VERSION).toBe("1.45.1");
 
     const guide = makeAgentGuideMarkdown();
     const reference = makeWebMcpMarkdown();
@@ -576,6 +576,10 @@ describe("agent-readable content", () => {
       );
     }
 
+    for (const body of [documents.guide, documents.reference, documents.agents, documents.skill]) {
+      expect(body).toContain("same validation.activeSelector before and after each screenshot");
+      expect(body).toContain("Share one retry with onBlankCapture");
+    }
     const guide = documents.guide;
     expect(guide).toContain("status as permission to redesign");
     expect(guide).toContain("correct every unintended finding");

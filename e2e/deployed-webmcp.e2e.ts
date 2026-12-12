@@ -4,6 +4,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 
 import { getRoom } from "./helpers";
+import { captureInspection, type InspectionFrame } from "./inspection-capture";
 
 const LANDING_WEBMCP_TOOL_NAMES = [
   "create_room",
@@ -1424,13 +1425,15 @@ test.describe("WebMCP browser acceptance", () => {
     ).toEqual(settledConnectorRevisions);
     expect(Object.keys(idleProjection.room.leases)).toEqual([]);
 
-    const preview = successData(
-      await callWebMcpTool<CanvasPreviewData>(page, "render_canvas_preview", {
+    const frame = async () => successData(
+      await callWebMcpTool<CanvasPreviewData & InspectionFrame>(page, "render_canvas_preview", {
         scope: { kind: "diagram", diagramId, expectedRevision: 1 },
         maxWidth: 1_000,
         maxHeight: 600,
       }),
     );
+    const { preview, pixels: previewPng } = await captureInspection(page, frame, ({ screenshotClip }) =>
+      page.screenshot({ type: "png", clip: screenshotClip }));
     expect(preview).toMatchObject({
       previewId: expect.stringMatching(/^preview_/),
       visualInspectionStatus: "not_performed",
@@ -1490,15 +1493,6 @@ test.describe("WebMCP browser acceptance", () => {
     expect(preview.screenshotClip.y + preview.screenshotClip.height).toBeLessThanOrEqual(
       viewport!.height,
     );
-    const previewPng = await page.screenshot({
-      type: "png",
-      clip: {
-        x: preview.screenshotClip.x,
-        y: preview.screenshotClip.y,
-        width: preview.screenshotClip.width,
-        height: preview.screenshotClip.height,
-      },
-    });
     expect(previewPng.subarray(0, 8)).toEqual(
       Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     );
@@ -2713,8 +2707,8 @@ test.describe("WebMCP browser acceptance", () => {
       await collaboratorContext.close();
     }
 
-    const preview = successData(
-      await callWebMcpTool<CanvasPreviewData>(page, "render_canvas_preview", {
+    const frame = async () => successData(
+      await callWebMcpTool<CanvasPreviewData & InspectionFrame>(page, "render_canvas_preview", {
         scope: {
           kind: "diagram",
           diagramId: afterLayout.diagram.id,
@@ -2724,6 +2718,8 @@ test.describe("WebMCP browser acceptance", () => {
         maxHeight: 600,
       }),
     );
+    const { preview, pixels: exactPreviewPng } = await captureInspection(page, frame, ({ screenshotClip }) =>
+      page.screenshot({ type: "png", clip: screenshotClip }));
     const revisionByObjectId = new Map(
       [...afterLayout.objects, ...afterLayout.connectors].map((object) => [
         object.id,
@@ -2758,10 +2754,6 @@ test.describe("WebMCP browser acceptance", () => {
     expect(preview.byteLength).toBeGreaterThan(0);
     expect(preview.presentation).toBe("live_canvas");
     await expect(page.getByRole("dialog", { name: "Canvas preview" })).toHaveCount(0);
-    const exactPreviewPng = await page.screenshot({
-      type: "png",
-      clip: preview.screenshotClip,
-    });
     expect(exactPreviewPng.subarray(0, 8)).toEqual(
       Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     );
