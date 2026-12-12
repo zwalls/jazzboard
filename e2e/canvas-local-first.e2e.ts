@@ -19,6 +19,12 @@ import {
   type RoomState,
 } from "./helpers";
 
+import {
+  installLocalFirstPollTrace,
+  readLocalFirstPollTrace,
+  waitForLocalFirstCadence,
+} from "./local-first-transport";
+
 const SOURCE_ID = "local-first-source";
 const TARGET_ID = "local-first-target";
 const CONNECTOR_ID = "local-first-connector";
@@ -287,13 +293,12 @@ async function delayHumanCommands(page: Page, roomId: string): Promise<DelayedHu
   };
 }
 
-function watchBackgroundRoomTraffic(page: Page, roomId: string) {
-  const counts = { polls: 0, presence: 0 };
-  const roomPath = `/api/rooms/${encodeURIComponent(roomId)}`;
+function watchPresenceTraffic(page: Page, roomId: string) {
+  const counts = { presence: 0 };
+  const roomPath = "/api/rooms/" + encodeURIComponent(roomId);
   const listener = (request: Request) => {
     const url = new URL(request.url());
-    if (request.method() === "GET" && url.pathname === roomPath) counts.polls += 1;
-    if (request.method() === "POST" && url.pathname === `${roomPath}/presence`) counts.presence += 1;
+    if (request.method() === "POST" && url.pathname === roomPath + "/presence") counts.presence += 1;
   };
   page.on("requestfinished", listener);
   return {
@@ -305,15 +310,18 @@ function watchBackgroundRoomTraffic(page: Page, roomId: string) {
 async function keepGateClosedPastTwoSeconds(
   page: Page,
   blockedAt: number,
-  counts: { polls: number; presence: number },
+  counts: { presence: number },
 ): Promise<void> {
+  // Require a new read, not an already-started read completing during the hold.
+  const { started: readsBeforeHoldCheck } = await readLocalFirstPollTrace(page);
   await page.mouse.move(1_090, 570);
   await page.waitForTimeout(120);
   await page.mouse.move(1_130, 610);
   await expect.poll(() => counts.presence, { timeout: 2_000 }).toBeGreaterThan(0);
   await expect
     .poll(
-      async () => counts.polls > 0 || await page.getByLabel("Connection: Live").isVisible(),
+      async () => (await page.getByLabel("Connection: Live").isVisible()) ||
+        (await readLocalFirstPollTrace(page)).completed > readsBeforeHoldCheck,
       { timeout: 5_500 },
     )
     .toBe(true);
@@ -339,6 +347,7 @@ test.describe("persisted canvas changes stay local-first until acknowledged", ()
     test.setTimeout(45_000);
     const host = await createRoomViaApi(page.request, "Mira Mover", "Local-first node move");
     await seedPersistedDiagram(page.request, host.room.id);
+    await installLocalFirstPollTrace(page, host.room.id);
     await page.goto(`/room/${encodeURIComponent(host.room.id)}`);
     await expect(page.getByTestId("semantic-canvas")).toBeVisible({ timeout: 20_000 });
     await expect(page.getByLabel("Canvas zoom controls")).toContainText(/\d+%/);
@@ -346,8 +355,9 @@ test.describe("persisted canvas changes stay local-first until acknowledged", ()
     await expect(renderedShape(page, CONNECTOR_ID)).toBeVisible();
 
     const agentContext = await browser.newContext({ baseURL: new URL(page.url()).origin });
+    await waitForLocalFirstCadence(page);
     const delayed = await delayHumanCommands(page, host.room.id);
-    const traffic = watchBackgroundRoomTraffic(page, host.room.id);
+    const traffic = watchPresenceTraffic(page, host.room.id);
     const samplerKey = "__jazzboard_local_first_move_samples__";
     let samples: VisibleFrame[] = [];
     try {
@@ -402,7 +412,6 @@ test.describe("persisted canvas changes stay local-first until acknowledged", ()
       ).toBeLessThan(5);
 
       const blockedAt = await delayed.firstBlockedAt;
-      traffic.counts.polls = 0;
       traffic.counts.presence = 0;
       await keepGateClosedPastTwoSeconds(page, blockedAt, traffic.counts);
 
@@ -555,6 +564,7 @@ test.describe("persisted canvas changes stay local-first until acknowledged", ()
     test.setTimeout(40_000);
     const host = await createRoomViaApi(page.request, "Tess Typist", "Local-first text edit");
     await seedPersistedDiagram(page.request, host.room.id);
+    await installLocalFirstPollTrace(page, host.room.id);
     await page.goto(`/room/${encodeURIComponent(host.room.id)}`);
     await expect(page.getByTestId("semantic-canvas")).toBeVisible({ timeout: 20_000 });
     await expect(renderedShape(page, TEXT_ID)).toBeVisible();
@@ -564,8 +574,9 @@ test.describe("persisted canvas changes stay local-first until acknowledged", ()
     const diagramBefore = baseline.room.diagrams[DIAGRAM_ID];
     expect(textBefore).toMatchObject({ kind: "text", content: ORIGINAL_TEXT, revision: 1 });
 
+    await waitForLocalFirstCadence(page);
     const delayed = await delayHumanCommands(page, host.room.id);
-    const traffic = watchBackgroundRoomTraffic(page, host.room.id);
+    const traffic = watchPresenceTraffic(page, host.room.id);
     const samplerKey = "__jazzboard_local_first_text_samples__";
     let samples: VisibleFrame[] = [];
     try {
@@ -587,7 +598,6 @@ test.describe("persisted canvas changes stay local-first until acknowledged", ()
       await editor.press("ControlOrMeta+Enter");
 
       const blockedAt = await delayed.firstBlockedAt;
-      traffic.counts.polls = 0;
       traffic.counts.presence = 0;
       await keepGateClosedPastTwoSeconds(page, blockedAt, traffic.counts);
       delayed.release();

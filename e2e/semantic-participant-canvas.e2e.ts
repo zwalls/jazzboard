@@ -11,6 +11,7 @@ import {
 } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { captureInspection, type InspectionFrame } from "./inspection-capture";
+import { installLocalFirstPollTrace, waitForLocalFirstCadence } from "./local-first-transport";
 
 import {
   connectorObject,
@@ -651,6 +652,10 @@ test.describe("first-party semantic participant canvas", () => {
       const collaboratorPage = await collaboratorContext.newPage();
       await installWebMcpShim(collaboratorPage);
       await Promise.all([
+        installLocalFirstPollTrace(page, host.room.id),
+        installLocalFirstPollTrace(collaboratorPage, host.room.id),
+      ]);
+      await Promise.all([
         page.goto(`/room/${encodeURIComponent(host.room.id)}`),
         collaboratorPage.goto(`/room/${encodeURIComponent(host.room.id)}`),
       ]);
@@ -671,6 +676,7 @@ test.describe("first-party semantic participant canvas", () => {
       const originalConnectorPath = await connector.locator(".semantic-canvas-object__connector-path").getAttribute("d");
       if (!originalSourceBounds || !originalConnectorPath) throw new Error("The seeded semantic diagram is not measurable.");
 
+      await Promise.all([waitForLocalFirstCadence(page), waitForLocalFirstCadence(collaboratorPage)]);
       const moveDelay = await delayHumanCommands(page, host.room.id);
       const moveSamplerKey = "__semantic_group_move_frames__";
       await startFrameSampler(page, [SOURCE_ID, TARGET_ID, CONNECTOR_ID], moveSamplerKey);
