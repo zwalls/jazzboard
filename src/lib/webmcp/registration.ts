@@ -1,5 +1,7 @@
 /// <reference types="webmcp-types" />
 
+import type { CanvasRuntime } from "@/lib/canvas/runtime";
+
 import {
   createJazzboardLifecycleWebMcpTools,
   JAZZBOARD_LIFECYCLE_READ_TOOL_NAMES,
@@ -62,6 +64,7 @@ import {
 } from "./local-viewport-tools";
 import type {
   JazzboardWebMcpBinding,
+  JazzboardWebMcpContext,
   JazzboardWebMcpDependencies,
   JazzboardWebMcpRegistrationStatus,
   ModelContextProvider,
@@ -181,49 +184,135 @@ export function createJazzboardRoomWebMcpTools(
   ];
 }
 
-/**
- * Owns one imperative WebMCP registration set. Call update from the room's
- * room/role lifecycle and dispose on unmount. AbortSignal is the current API's
- * unregistration mechanism.
- */
+type RendererToolCallbacks = Readonly<Required<Pick<
+  JazzboardWebMcpContext, "renderCanvasPreview" | "saveCanvasPng"
+>>>;
+
+type RoomRenderer = Readonly<{
+  runtime: CanvasRuntime | null;
+  callbacks: RendererToolCallbacks;
+}>;
+
+type ActiveRoomCatalog = {
+  controller: AbortController;
+  modelContext: WebMCP.ModelContext;
+  registerTool: WebMCP.ModelContext["registerTool"];
+  scope: JazzboardWebMcpBinding;
+  renderer: RoomRenderer | undefined;
+  names: string[];
+  initialRegistration: Promise<unknown> | null;
+};
+
+const INITIAL_RENDERER_TOOLS: ReadonlySet<string> = new Set([
+  "export_canvas_png",
+  "render_canvas_preview",
+]);
+
+const PARTICIPANT_BEFORE_RENDERER = JAZZBOARD_ROOM_PARTICIPANT_WEBMCP_TOOL_NAMES
+  .filter((name) => !INITIAL_RENDERER_TOOLS.has(name));
+
+/** Owns the role-scoped catalog and the abort signal for every tool it publishes. */
 export class JazzboardWebMcpRegistrar {
-  private registrationController: AbortController | null = null;
+  private catalog: ActiveRoomCatalog | null = null;
+  private readonly seenRendererContexts = new WeakSet<JazzboardWebMcpContext>();
   private readonly activeToolActivityReleases = new Set<(immediate?: boolean) => void>();
-  private generation = 0;
 
   constructor(
     private readonly dependencies: JazzboardWebMcpDependencies = {},
     private readonly getModelContext: ModelContextProvider = documentModelContext,
   ) {}
 
-  async update(binding: JazzboardWebMcpBinding | null): Promise<JazzboardWebMcpRegistrationStatus> {
-    this.clearRegistration();
-    const generation = this.generation;
+  async update(
+    binding: JazzboardWebMcpBinding | null,
+    renderer?: RoomRenderer,
+  ): Promise<JazzboardWebMcpRegistrationStatus> {
     const modelContext = this.getModelContext();
+    const prior = this.catalog;
+    const canRenderPng = renderer?.runtime?.capabilities.renderPng === true;
+    const firstRenderer = binding && renderer?.runtime
+      && !this.seenRendererContexts.has(binding.context);
+    if (binding && renderer?.runtime) this.seenRendererContexts.add(binding.context);
 
-    if (!modelContext) {
+    const effective = binding && renderer && canRenderPng
+      ? {
+          ...binding,
+          context: {
+            ...binding.context,
+            renderCanvasPreview: renderer.callbacks.renderCanvasPreview,
+            saveCanvasPng: renderer.callbacks.saveCanvasPng,
+          },
+        }
+      : binding;
+
+    if (
+      modelContext && binding?.role === "participant" && effective && prior
+      && firstRenderer && canRenderPng && renderer?.runtime?.rendererId === "jazzboard-semantic-v1"
+      && prior.modelContext === modelContext && prior.registerTool === modelContext.registerTool
+      && prior.scope.roomId === binding.roomId && prior.scope.role === binding.role
+      && prior.scope.participantId === binding.participantId
+      && prior.scope.context === binding.context && Object.isFrozen(binding.context)
+      && !binding.context.renderCanvasPreview && !binding.context.saveCanvasPng
+      && prior.renderer?.runtime === null && renderer.callbacks === prior.renderer.callbacks
+      && Object.isFrozen(renderer.callbacks) && prior.initialRegistration
+      && this.activeToolActivityReleases.size === 0
+      && prior.names.length === PARTICIPANT_BEFORE_RENDERER.length
+      && prior.names.every((name, index) => name === PARTICIPANT_BEFORE_RENDERER[index])
+    ) {
+      const additions = [
+        ...createJazzboardPngExportWebMcpTools(effective, this.dependencies),
+        ...createJazzboardPreviewWebMcpTools(effective, this.dependencies)
+          .filter((tool) => tool.name === "render_canvas_preview"),
+      ];
+      if (
+        additions.length === 2
+        && additions[0].name === "export_canvas_png"
+        && additions[1].name === "render_canvas_preview"
+      ) {
+        this.clearPresentation();
+        return this.complete(
+          prior,
+          binding,
+          [...JAZZBOARD_ROOM_PARTICIPANT_WEBMCP_TOOL_NAMES],
+          () => Promise.all([prior.initialRegistration, this.register(prior, effective, additions)]),
+        );
+      }
+    }
+
+    this.clearRegistration();
+    if (!modelContext || !binding || !effective) {
       return {
-        supported: false,
+        supported: !!modelContext,
         roomId: binding?.roomId ?? null,
         role: binding?.role ?? null,
         registeredToolNames: [],
       };
     }
 
-    if (!binding) {
-      return {
-        supported: true,
-        roomId: null,
-        role: null,
-        registeredToolNames: [],
-      };
-    }
+    const definitions = createJazzboardRoomWebMcpTools(effective, this.dependencies);
+    const catalog: ActiveRoomCatalog = {
+      controller: new AbortController(),
+      modelContext,
+      registerTool: modelContext.registerTool,
+      scope: { ...binding },
+      renderer,
+      names: definitions.map((tool) => tool.name),
+      initialRegistration: null,
+    };
+    this.catalog = catalog;
+    return this.complete(catalog, binding, catalog.names, () => {
+      catalog.initialRegistration = this.register(catalog, effective, definitions);
+      return catalog.initialRegistration;
+    });
+  }
 
-    const controller = new AbortController();
-    this.registrationController = controller;
+  private register(
+    catalog: ActiveRoomCatalog,
+    binding: JazzboardWebMcpBinding,
+    definitions: WebMCP.ModelContextTool[],
+  ): Promise<unknown> {
     // Tool names and descriptions already carry the model-facing semantics.
     // Omit optional display titles from the registered production descriptor.
-    const tools = createJazzboardRoomWebMcpTools(binding, this.dependencies).map((tool) => {
+    const tools = definitions.map((tool) => {
       const execute = tool.execute;
       const registeredTool: WebMCP.ModelContextTool = {
         ...tool,
@@ -271,31 +360,29 @@ export class JazzboardWebMcpRegistrar {
       return registeredTool;
     });
 
+    return Promise.all(
+      tools.map((tool) => catalog.modelContext.registerTool(tool, { signal: catalog.controller.signal })),
+    );
+  }
+
+  private async complete(
+    catalog: ActiveRoomCatalog,
+    binding: JazzboardWebMcpBinding,
+    names: string[],
+    register: () => Promise<unknown>,
+  ): Promise<JazzboardWebMcpRegistrationStatus> {
     try {
-      await Promise.all(
-        tools.map((tool) => modelContext.registerTool(tool, { signal: controller.signal })),
-      );
+      await register();
     } catch (error) {
-      controller.abort();
-      if (this.registrationController === controller) this.registrationController = null;
+      if (this.catalog === catalog) this.clearRegistration();
+      else catalog.controller.abort();
       throw error;
     }
-
-    if (generation !== this.generation || controller.signal.aborted) {
-      controller.abort();
-      return {
-        supported: true,
-        roomId: binding.roomId,
-        role: binding.role,
-        registeredToolNames: [],
-      };
-    }
-
     return {
       supported: true,
       roomId: binding.roomId,
       role: binding.role,
-      registeredToolNames: tools.map((tool) => tool.name),
+      registeredToolNames: this.catalog === catalog && !catalog.controller.signal.aborted ? names : [],
     };
   }
 
@@ -304,9 +391,13 @@ export class JazzboardWebMcpRegistrar {
   }
 
   private clearRegistration(): void {
-    this.generation += 1;
-    this.registrationController?.abort();
-    this.registrationController = null;
+    const previous = this.catalog;
+    this.catalog = null;
+    previous?.controller.abort();
+    this.clearPresentation();
+  }
+
+  private clearPresentation(): void {
     for (const release of this.activeToolActivityReleases) release(true);
     this.activeToolActivityReleases.clear();
     this.dependencies.canvasPreviewTransport?.dispose?.();
