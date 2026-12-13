@@ -669,12 +669,19 @@ export const presenceRequestSchema = z.object({
     .default(null),
 });
 
+const expectedSpotlightInvitationSchema = z.strictObject({
+  presenterId: z.string().min(1).max(160),
+  target: actorKindSchema,
+  startedAt: z.number().int().nonnegative(),
+  invitationId: z.uuid().optional(),
+});
+
 export const spotlightRequestSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("start"), target: actorKindSchema }),
   z.object({ action: z.literal("request"), target: actorKindSchema }),
   z.object({ action: z.literal("stop") }),
   z.object({ action: z.literal("handoff") }),
   z.object({ action: z.literal("dismiss_request") }),
-  z.object({ action: z.literal("join") }),
-  z.object({ action: z.literal("leave") }),
+  z.object({ action: z.literal("join"), expectedInvitation: expectedSpotlightInvitationSchema.optional() }),
+  z.object({ action: z.literal("leave"), expectedInvitation: expectedSpotlightInvitationSchema.optional() }),
 ]);

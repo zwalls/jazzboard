@@ -1,5 +1,7 @@
 "use client";
 
+import type { SpotlightInvitationIdentity } from "@/lib/domain/spotlight-invitation";
+
 import {
   useCallback,
   useEffect,
@@ -1282,7 +1284,8 @@ export function useRoom(roomId: string) {
     async (
       value:
         | { action: "start" | "request"; target: ActorKind }
-        | { action: "stop" | "handoff" | "dismiss_request" | "join" | "leave" },
+        | { action: "stop" | "handoff" | "dismiss_request" }
+        | { action: "join" | "leave"; expectedInvitation?: SpotlightInvitationIdentity },
     ) => {
       const response = await apiRequest<RoomResponse>(`/api/rooms/${roomId}/spotlight`, {
         method: "POST",

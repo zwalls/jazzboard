@@ -36,6 +36,7 @@ import {
   type GuidedWalkthrough,
   type GuidedWalkthroughDisplay,
 } from "@/lib/canvas/guided-walkthrough";
+import { spotlightInvitationIdentity, spotlightInvitationKey } from "@/lib/domain/spotlight-invitation";
 import type {
   ActorKind,
   CanvasObject,
@@ -67,6 +68,7 @@ import type { BoardMenuActions } from "./canvas-surface-types";
 import { ActivityTimeline, type ActivityActorFilter } from "./ActivityTimeline";
 import { AgentAvatar, isAgentActivityWorking } from "./AgentAvatar";
 import { AskAgentPanel } from "./AskAgentPanel";
+import { SpotlightInvitation } from "./SpotlightInvitation";
 import { DurabilityPanel, type DurabilityPanelMode } from "./DurabilityPanel";
 import { ReviewPanel } from "./ReviewPanel";
 import {
@@ -177,8 +179,9 @@ export function JazzboardRoom({ roomId, remoteMcpEnabled = false, agentMentionsE
   const [persistentChromeHost, setPersistentChromeHost] = useState<HTMLDivElement | null>(null);
   const [toast, setToast] = useState<{ message: string; details?: unknown } | null>(null);
   const [now, setNow] = useState(() => Date.now());
-  const [declinedSpotlight, setDeclinedSpotlight] = useState<number | null>(null);
-  const spotlightJoinRef = useRef<number | null>(null);
+  const [declinedInvitationKey, setDeclinedInvitationKey] = useState<string | null>(null);
+  const [leavingInvitationKey, setLeavingInvitationKey] = useState<string | null>(null);
+  const pendingSpotlightLeave = useRef<string | null>(null);
   const roomStateRef = useRef(room);
   const selectionRef = useRef(selection);
   const canvasRuntimeRef = useRef(canvasRuntime);
@@ -210,7 +213,11 @@ export function JazzboardRoom({ roomId, remoteMcpEnabled = false, agentMentionsE
   }, []);
 
   const updateDeclinedSpotlight = useCallback((startedAt: number | null) => {
-    setDeclinedSpotlight(startedAt);
+    const current = roomStateRef.current;
+    if (startedAt === null) setDeclinedInvitationKey(null);
+    else if (current?.spotlight?.startedAt === startedAt) {
+      setDeclinedInvitationKey(spotlightInvitationKey(current.id, current.spotlight));
+    }
   }, []);
 
   const leaveRoomView = useCallback(() => {
@@ -541,29 +548,17 @@ export function JazzboardRoom({ roomId, remoteMcpEnabled = false, agentMentionsE
     webMcpToolActivityTracker,
   ]);
 
-  useEffect(() => {
-    if (!room?.spotlight || !participantId) return;
-    const spotlight = room.spotlight;
-    if (spotlight.presenterId === participantId) return;
-    if (spotlight.followingParticipantIds.includes(participantId)) return;
-    if (declinedSpotlight === spotlight.startedAt) return;
-    if (spotlightJoinRef.current) window.clearTimeout(spotlightJoinRef.current);
-    spotlightJoinRef.current = window.setTimeout(
-      () => void spotlightAction({ action: "join" }).catch(() => undefined),
-      Math.max(spotlight.autoFollowAt - Date.now(), 0),
-    );
-    return () => {
-      if (spotlightJoinRef.current) window.clearTimeout(spotlightJoinRef.current);
-    };
-  }, [declinedSpotlight, participantId, room?.spotlight, spotlightAction]);
-
+  const spotlight = room?.spotlight ?? null;
+  const invitationKey = room && spotlight ? spotlightInvitationKey(room.id, spotlight) : null;
+  const declined = invitationKey !== null && declinedInvitationKey === invitationKey;
   let spotlightFollowTarget: FollowTarget = null;
   if (
-    room?.spotlight &&
+    spotlight &&
+    !declined &&
     participantId &&
-    room.spotlight.followingParticipantIds.includes(participantId)
+    spotlight.followingParticipantIds.includes(participantId)
   ) {
-    spotlightFollowTarget = { participantId: room.spotlight.presenterId, kind: room.spotlight.target };
+    spotlightFollowTarget = { participantId: spotlight.presenterId, kind: spotlight.target };
   }
   const effectiveFollowTarget = spotlightFollowTarget ?? followTarget;
   const followedParticipant =
@@ -620,15 +615,12 @@ export function JazzboardRoom({ roomId, remoteMcpEnabled = false, agentMentionsE
     ? isAgentActivityWorking(followedParticipant.agent.activity, now)
     : false;
   const selfAgentWorking = isAgentActivityWorking(self.agent.activity, now);
-  const spotlight = room.spotlight;
   const presenter = spotlight ? room.participants[spotlight.presenterId] : null;
   const handoffRequester = spotlight?.handoffRequest
     ? room.participants[spotlight.handoffRequest.requesterId]
     : null;
   const requestedBySelf = spotlight?.handoffRequest?.requesterId === participantId;
-  const countdown = spotlight ? Math.max(0, Math.ceil((spotlight.autoFollowAt - now) / 1_000)) : 0;
   const followingSpotlight = spotlight?.followingParticipantIds.includes(participantId) ?? false;
-  const declined = spotlight ? declinedSpotlight === spotlight.startedAt : false;
   const diagrams = Object.values(room.diagrams ?? {}).sort((a, b) => b.updatedAt - a.updatedAt);
   const participantCount = Object.keys(room.participants).length;
   const connectionLabel = controller.connection === "live"
@@ -777,10 +769,25 @@ export function JazzboardRoom({ roomId, remoteMcpEnabled = false, agentMentionsE
     window.setTimeout(() => setDiagramAnnouncement(""), 4_000);
   }
 
-  async function declineCurrentSpotlight() {
-    if (!spotlight) return;
-    updateDeclinedSpotlight(spotlight.startedAt);
-    await controller.spotlight({ action: "leave" }).catch((error) => showError(String(error)));
+  async function declineCurrentSpotlight(settling?: Promise<unknown>) {
+    if (!spotlight || !invitationKey || pendingSpotlightLeave.current === invitationKey) return;
+    pendingSpotlightLeave.current = invitationKey;
+    setLeavingInvitationKey(invitationKey);
+    setDeclinedInvitationKey(invitationKey);
+    try {
+      if (settling) await settling.catch(() => undefined);
+      await spotlightAction({ action: "leave", expectedInvitation: spotlightInvitationIdentity(spotlight) });
+    } catch (error) {
+      const current = roomStateRef.current;
+      if (current?.spotlight && spotlightInvitationKey(current.id, current.spotlight) === invitationKey) {
+        showError(String(error));
+      }
+    } finally {
+      if (pendingSpotlightLeave.current === invitationKey) {
+        pendingSpotlightLeave.current = null;
+        setLeavingInvitationKey(null);
+      }
+    }
   }
 
   function chooseSpotlightTarget(target: ActorKind) {
@@ -1086,26 +1093,27 @@ export function JazzboardRoom({ roomId, remoteMcpEnabled = false, agentMentionsE
         </div>
       ) : null}
 
-      {spotlight && presenter && spotlight.presenterId !== participantId && !followingSpotlight && !declined ? (
-        <div className={styles.spotlightInvite} role="status" aria-live="polite">
-          <span className={styles.pulseDot} style={{ background: presenter.color }} />
-          <div>
-            <strong>{presenter.displayName} is spotlighting their {spotlight.target}</strong>
-            <span>{countdown > 0 ? `Following in ${countdown}…` : "Joining Spotlight…"}</span>
-          </div>
-          <button onClick={() => void controller.spotlight({ action: "join" })}>Follow now</button>
-          <button className={styles.secondaryButton} onClick={() => void declineCurrentSpotlight()}>
-            Decline
-          </button>
-        </div>
+      {spotlight && invitationKey && presenter && spotlight.presenterId !== participantId && !followingSpotlight && !declined ? (
+        <SpotlightInvitation
+          key={JSON.stringify([participantId, invitationKey])}
+          presenterName={presenter.displayName}
+          presenterColor={presenter.color}
+          target={spotlight.target}
+          onFollow={() => spotlightAction({ action: "join", expectedInvitation: spotlightInvitationIdentity(spotlight) })}
+          onDecline={(settling) => void declineCurrentSpotlight(settling)}
+          onFollowError={(error) => showError(String(error))}
+        />
       ) : null}
 
       {spotlight && presenter && declined ? (
         <button
           className={styles.rejoinSpotlight}
+          disabled={leavingInvitationKey === invitationKey}
           onClick={() => {
-            updateDeclinedSpotlight(null);
-            void spotlightAction({ action: "join" });
+            if (pendingSpotlightLeave.current === invitationKey) return;
+            void spotlightAction({ action: "join", expectedInvitation: spotlightInvitationIdentity(spotlight) })
+              .then(() => setDeclinedInvitationKey((current) => current === invitationKey ? null : current))
+              .catch((error: unknown) => showError(String(error)));
           }}
         >
           <Radio size={14} /> Rejoin {presenter.displayName}’s Spotlight
