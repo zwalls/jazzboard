@@ -150,7 +150,7 @@ The shared semantic transaction path accepts authorized human and agent actors. 
 - Follow privately tracks an exact participant's human cursor or active agent viewport; it never mirrors application chrome.
 - The follower sees the owner's color and an explicit human-versus-agent label, can stop at any time, and leaves Follow when directly taking canvas control.
 - Any eligible participant can start Spotlight with their human cursor or active agent as target.
-- The room receives a five-second invitation window before auto-follow. A participant can join, decline, leave, or rejoin while Spotlight remains active.
+- Each recipient receives five visible, actionable seconds on the current invitation before auto-follow. A participant can join, decline, leave, or rejoin while Spotlight remains active.
 - A participant can request a handoff. The current presenter can approve or dismiss it, and only the presenter can stop Spotlight.
 - Participant WebMCP covers the complete lifecycle: read collaboration state, Follow, stop following, start/request/stop/join/leave Spotlight, approve/dismiss handoff, and leave the room view.
 - Leaving the room view navigates home. It does not delete the room or revoke the signed session's existing membership.

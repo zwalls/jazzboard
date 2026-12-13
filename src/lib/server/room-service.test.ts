@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { LEASE_DURATION_MS } from "@/lib/domain/engine";
 import { DomainError } from "@/lib/domain/errors";
+import { spotlightInvitationIdentity } from "@/lib/domain/spotlight-invitation";
 import type { CanvasCommand, RevertDiagramExpectation, RevertObjectExpectation, RoomEvent } from "@/lib/domain/types";
 
 import {
@@ -684,6 +685,35 @@ describe("room service authorization", () => {
       followingParticipantIds: ["p_spectator"],
       handoffRequest: null,
     });
+  });
+
+  it("fences a scoped join and leave against the current Spotlight generation, even in the same millisecond", async () => {
+    const { room } = await seededRoom();
+    const roomId = room.id;
+    const presenterId = "p_owner";
+    const viewerId = "p_spectator";
+    const start = () => updateSpotlight({ roomId, participantId: presenterId, action: "start", target: "human" });
+    const previous = await start();
+    const previousScope = spotlightInvitationIdentity(previous.spotlight!);
+    await updateSpotlight({ roomId, participantId: presenterId, action: "stop" });
+    const current = await start();
+    const currentScope = spotlightInvitationIdentity(current.spotlight!);
+    expect(currentScope.startedAt).toBe(previousScope.startedAt);
+    expect(currentScope.invitationId).toBeTruthy();
+    expect(currentScope.invitationId).not.toBe(previousScope.invitationId);
+    const action = (action: "join" | "leave", expectedInvitation: typeof currentScope) =>
+      updateSpotlight({ roomId, participantId: viewerId, action, expectedInvitation });
+
+    await expectDomainError(action("join", previousScope), "REVISION_CONFLICT");
+    const joined = await action("join", currentScope);
+    expect(joined.spotlight?.followingParticipantIds).toEqual([presenterId, viewerId]);
+    await expectDomainError(action("leave", previousScope), "REVISION_CONFLICT");
+    const unchanged = await getRoomStore().getRoom(roomId);
+    expect(unchanged?.stateRevision).toBe(joined.stateRevision);
+    expect(unchanged?.spotlight?.followingParticipantIds).toEqual([presenterId, viewerId]);
+    const declined = await action("leave", currentScope);
+    expect(declined.spotlight?.followingParticipantIds).toEqual([presenterId]);
+    expect(declined.roomRevision).toBe(previous.roomRevision);
   });
 
   it("attributes WebMCP Spotlight actions to the agent and activates it atomically", async () => {

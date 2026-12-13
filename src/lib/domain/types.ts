@@ -280,6 +280,7 @@ export type ObjectLeaseAction =
   | { action: "release-many"; targets: ObjectLeaseTokenTarget[] };
 
 export type Spotlight = {
+  invitationId?: string;
   presenterId: string;
   target: ActorKind;
   startedAt: number;

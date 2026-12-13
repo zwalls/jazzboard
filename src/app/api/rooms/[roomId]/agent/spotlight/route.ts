@@ -28,6 +28,7 @@ export async function POST(request: Request, context: Context): Promise<Response
         actorKind: "agent",
         action: body.action,
         target: "target" in body ? body.target : undefined,
+        expectedInvitation: "expectedInvitation" in body ? body.expectedInvitation : undefined,
       }),
     });
     return json({ ok: true, room });

@@ -24,6 +24,11 @@ import {
   MAX_ROOM_REVIEW_PROPOSALS,
   roomActivitySummary,
 } from "@/lib/domain/review";
+import {
+  matchesSpotlightInvitation,
+  SPOTLIGHT_INVITATION_MS,
+  type SpotlightInvitationIdentity,
+} from "@/lib/domain/spotlight-invitation";
 import type {
   ActivityMutationMetadata,
   ActorKind,
@@ -1079,11 +1084,15 @@ export async function updateSpotlight(input: {
   actorKind?: ActorKind;
   action: "start" | "request" | "stop" | "handoff" | "dismiss_request" | "join" | "leave";
   target?: ActorKind;
+  expectedInvitation?: SpotlightInvitationIdentity;
 }): Promise<RoomState> {
   return getRoomStore().transact(
     input.roomId,
     (room) => {
       const participant = requireParticipant(room, input.participantId);
+      if (input.expectedInvitation && !matchesSpotlightInvitation(room.spotlight, input.expectedInvitation)) {
+        throw new DomainError("REVISION_CONFLICT", "This Spotlight invitation is no longer active.");
+      }
       const actorKind = input.actorKind ?? "human";
       const now = Date.now();
       if (actorKind === "agent") {
@@ -1102,10 +1111,11 @@ export async function updateSpotlight(input: {
           throw new DomainError("INVALID_OPERATION", "Your agent becomes spotlightable after its first successful tool call.");
         }
         room.spotlight = {
+          invitationId: randomUUID(),
           presenterId: input.participantId,
           target: input.target ?? "human",
           startedAt: now,
-          autoFollowAt: now + 5_000,
+          autoFollowAt: now + SPOTLIGHT_INVITATION_MS,
           followingParticipantIds: [input.participantId],
           handoffRequest: null,
         } satisfies Spotlight;
@@ -1145,10 +1155,11 @@ export async function updateSpotlight(input: {
           throw new DomainError("INVALID_OPERATION", "The requested agent is no longer active.");
         }
         room.spotlight = {
+          invitationId: randomUUID(),
           presenterId: request.requesterId,
           target: request.target,
           startedAt: now,
-          autoFollowAt: now + 5_000,
+          autoFollowAt: now + SPOTLIGHT_INVITATION_MS,
           followingParticipantIds: [request.requesterId],
           handoffRequest: null,
         };
