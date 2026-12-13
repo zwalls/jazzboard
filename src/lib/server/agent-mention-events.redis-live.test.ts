@@ -144,4 +144,59 @@ live("Jazzboard mentions over real Redis and the native MCP Events SDK", () => {
     expect(received).toHaveLength(2);
     expect(await redis.get(record)).toBeNull();
   }, 12000);
+
+  it("drains a contended burst in FIFO order, leaves further work due and fences concurrent wakes", async () => {
+    received.length = 0;
+    const participantId = "p_" + randomUUID();
+    const room = await getRoomStore().createRoom({ participantId, displayName: "Owner", title: "Burst fixture" });
+    const roomId = room.id;
+    const bot = await createRemoteMcpGrant(resource, { roomId, participantId, label: "Fixture", access: "write" });
+    const subscribed = await rpc(bot.token, "events/subscribe", {
+      name, arguments: { roomId }, delivery: { mode: "webhook", url: callback, secret },
+    });
+    expect(subscribed.result.id).toEqual(expect.any(String));
+    record = namespace + sha256(JSON.stringify([roomId, participantId, bot.id]));
+    const send = (messageId: string) => createAgentMessage({
+      roomId, participantId, connectionId: bot.id, messageId, prompt: "Synthetic prompt", selectedObjectIds: [messageId],
+    });
+    const wake = () => dispatchAgentMention(roomId, participantId, bot.id);
+    const seen = () => received.map(({ data }) => (data as { messageId: string }).messageId);
+    let release!: () => void;
+    let started!: () => void;
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    const began = new Promise<void>((resolve) => { started = resolve; });
+    const webHook = vi.mocked(postMentionWebhook);
+    const transport = webHook.getMockImplementation()!;
+    webHook.mockImplementationOnce(async (...args) => {
+      const result = await transport(...args);
+      started();
+      await hold;
+      return result;
+    });
+
+    await send("burst_a");
+    const active = wake();
+    try {
+      await began;
+      for (const id of ["burst_b", "burst_c", "burst_d", "burst_e"]) {
+        await send(id);
+        await wake();
+      }
+      expect(seen()).toEqual(["burst_a"]);
+      release();
+      await active;
+
+      expect(seen()).toEqual(["burst_a", "burst_b", "burst_c"]);
+      const advanced = JSON.parse((await redis.get(record))!);
+      expect(advanced).toMatchObject({ sequence: 3, retry: 0 });
+      expect(Number(await redis.zscore(namespace + "due", record))).toBeLessThanOrEqual(Date.now());
+      await Promise.all([reconcileAgentMentions(), reconcileAgentMentions()]);
+      expect(seen()).toEqual(["burst_a", "burst_b", "burst_c", "burst_d", "burst_e"]);
+      expect(new Set(received.map(({ header }) => header)).size).toBe(5);
+    } finally {
+      release();
+      await active;
+    }
+  }, 12_000);
+
 });
