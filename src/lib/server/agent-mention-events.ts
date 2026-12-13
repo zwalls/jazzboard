@@ -5,7 +5,7 @@ import type { AuthInfo, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 
 import { listAgentMessages } from "./agent-message-service";
-import { postMentionWebhook, signedMentionHeaders, trustedMentionCallback } from "./agent-mention-webhook";
+import { MENTION_WEBHOOK_TIMEOUT_MS, postMentionWebhook, signedMentionHeaders, trustedMentionCallback } from "./agent-mention-webhook";
 import { sha256 } from "./idempotency";
 import { listRemoteMcpGrants, remoteGrantIdSchema, remoteRoomIdSchema, requireRemoteMcpGrant } from "./remote-mcp-auth";
 import { agentMentionsEnabled, loadRemoteMcpConfiguration } from "./remote-mcp-config";
@@ -15,6 +15,11 @@ import { deriveSessionSecretValue } from "./session";
 const name = "jazzboard.agent_mentioned";
 const prefix = "jazzboard:{agent-mention-events}:v1:";
 const due = prefix + "due";
+const LEASE_MS = 20_000;
+const MAX_MESSAGES_PER_DISPATCH = 3;
+// Leave the full receiver timeout for every send. The cron has four waves per invocation.
+const FOLLOW_UP_START_WINDOW_MS = 4_000;
+const LEASE_SEND_RESERVE_MS = MENTION_WEBHOOK_TIMEOUT_MS + 500;
 const feed = z.strictObject({ roomId: remoteRoomIdSchema });
 const payload = z.strictObject({ roomId: remoteRoomIdSchema, messageId: z.string(), objectIds: z.array(z.string()).max(100) });
 const Principal = z.tuple([remoteRoomIdSchema, z.string().min(1).max(160), remoteGrantIdSchema]);
@@ -115,6 +120,11 @@ else
 end
 return 1
 `;
+const CAN_DELIVER = `
+if redis.call('GET', KEYS[1]) ~= ARGV[1] or redis.call('GET', KEYS[2]) ~= ARGV[2] then return 0 end
+if redis.call('PTTL', KEYS[2]) < tonumber(ARGV[3]) then return 0 end
+return 1
+`;
 const REMOVE_GONE = `
 if redis.call('EXISTS', KEYS[1]) == 0 then redis.call('ZREM', KEYS[2], KEYS[1]) end
 return 1
@@ -194,63 +204,89 @@ export function registerAgentMentionEvents(server: McpServer) {
   });
 }
 
+async function dispatchNext(
+  redis: Store, origin: string, location: string, lease: string, leaseId: string,
+  immediate: boolean, continuation?: Readonly<{ raw: string; deadline: number }>,
+): Promise<string | null> {
+  const raw = await redis.get(location);
+  // Renewal can race an acknowledged cursor update. A burst may continue
+  // only from the exact record it advanced, not a replacement generation.
+  if (continuation && raw !== continuation.raw) return null;
+  if (!raw) {
+    await redis.eval(REMOVE_GONE, 2, location, due);
+    return null;
+  }
+  const subscription = JSON.parse(raw) as Entry;
+  if (subscription.notBefore > Date.now() && (!immediate || subscription.retry > 0)) return null;
+  const advance = async (entry: Entry | null) => {
+    const next = entry ? JSON.stringify(entry) : "";
+    const updated = await redis.eval(ADVANCE, 3, location, due, lease, raw, next, entry?.notBefore ?? 0, leaseId);
+    return updated === 1 && next ? next : null;
+  };
+  const url = trustedMentionCallback(subscription.url, origin);
+  if (!url || Date.parse(subscription.refreshBefore) <= Date.now()
+    || !await authorized(subscription.arguments, subscription.principal)) {
+    await advance(null);
+    return null;
+  }
+  const [roomId, participantId, connectionId] = unpack(subscription.principal);
+  const inbox = await listAgentMessages({
+    roomId, participantId, connectionId, limit: 1, afterSequence: subscription.sequence,
+  });
+  const message = inbox.messages[0];
+  if (!message) {
+    // A contending post may have been committed after this read. Once we made
+    // progress, keep its due mark rather than pushing a possibly new tail back.
+    if (!continuation) {
+      await advance({ ...subscription, notBefore: Date.now() + 60_000, retry: 0 });
+    }
+    return null;
+  }
+  if (message.createdAt < subscription.since || message.state === "answered") {
+    return advance({ ...subscription, sequence: message.sequence, notBefore: Date.now(), retry: 0 });
+  }
+  const data = { roomId, messageId: message.id, objectIds: message.context.selection.objectIds };
+  await experimental_validateMcpEventDelivery({ event, subscription, payload: data });
+  if (await redis.eval(CAN_DELIVER, 2, location, lease, raw, leaseId, LEASE_SEND_RESERVE_MS) !== 1
+    || (continuation && performance.now() >= continuation.deadline)) return null;
+  const id = "mention_" + sha256(JSON.stringify([roomId, connectionId, message.id, message.sequence, message.createdAt]));
+  const body = JSON.stringify({ eventId: id, name, timestamp: new Date(message.createdAt).toISOString(), data, cursor: null });
+  let status = 0;
+  try {
+    const { sealed, previous, rotateUntil } = subscription;
+    const headers = signedMentionHeaders(id, subscription.id, unseal(sealed, subscription.id), body, new Date(),
+      previous && (rotateUntil ?? 0) > Date.now() ? unseal(previous, subscription.id) : undefined);
+    ({ status } = await postMentionWebhook(url, body, headers));
+  } catch {
+    status = 0;
+  }
+  if (status === 410) {
+    await advance(null);
+    return null;
+  }
+  const success = status >= 200 && status < 300;
+  const retryable = status === 0 || status === 408 || status === 425 || status === 429 || status >= 500;
+  const failures = subscription.retry + 1;
+  const retry = !success && retryable && failures < 6;
+  const advanced = await advance({
+    ...subscription, sequence: retry ? subscription.sequence : message.sequence, retry: retry ? failures : 0,
+    notBefore: Date.now() + (retry ? 1500 * 2 ** failures : 0),
+  });
+  return success ? advanced : null;
+}
+
 async function dispatch(redis: Store, origin: string, location: string, immediate = false) {
   const lease = location + ":lease", leaseId = randomUUID();
-  if (!await redis.set(lease, leaseId, "PX", 20000, "NX")) return;
+  if (!await redis.set(lease, leaseId, "PX", LEASE_MS, "NX")) return;
+  const deadline = performance.now() + FOLLOW_UP_START_WINDOW_MS;
   try {
-    const raw = await redis.get(location);
-    if (!raw) {
-      await redis.eval(REMOVE_GONE, 2, location, due);
-      return;
+    let continuation: Readonly<{ raw: string; deadline: number }> | undefined;
+    for (let index = 0; index < MAX_MESSAGES_PER_DISPATCH; index += 1) {
+      if (continuation && performance.now() >= deadline) return;
+      const raw = await dispatchNext(redis, origin, location, lease, leaseId, immediate, continuation);
+      if (!raw) return;
+      continuation = { raw, deadline };
     }
-    const subscription = JSON.parse(raw) as Entry;
-    if (subscription.notBefore > Date.now() && (!immediate || subscription.retry > 0)) return;
-    const advance = (entry: Entry | null) => redis.eval(ADVANCE, 3, location, due, lease, raw,
-      entry ? JSON.stringify(entry) : "", entry?.notBefore ?? 0, leaseId);
-    const url = trustedMentionCallback(subscription.url, origin);
-    if (!url || Date.parse(subscription.refreshBefore) <= Date.now()
-      || !await authorized(subscription.arguments, subscription.principal)) {
-      await advance(null);
-      return;
-    }
-    const [roomId, participantId, connectionId] = unpack(subscription.principal);
-    const inbox = await listAgentMessages({
-      roomId, participantId, connectionId, limit: 1, afterSequence: subscription.sequence,
-    });
-    const message = inbox.messages[0];
-    if (!message || message.createdAt < subscription.since || message.state === "answered") {
-      await advance({
-        ...subscription, sequence: message?.sequence ?? subscription.sequence,
-        notBefore: Date.now() + (message ? 0 : 60_000), retry: 0,
-      });
-      return;
-    }
-    const data = { roomId, messageId: message.id, objectIds: message.context.selection.objectIds };
-    await experimental_validateMcpEventDelivery({ event, subscription, payload: data });
-    if (await redis.get(location) !== raw || await redis.get(lease) !== leaseId) return;
-    const id = "mention_" + sha256(JSON.stringify([roomId, connectionId, message.id, message.sequence, message.createdAt]));
-    const body = JSON.stringify({ eventId: id, name, timestamp: new Date(message.createdAt).toISOString(), data, cursor: null });
-    let status = 0;
-    try {
-      const { sealed, previous, rotateUntil } = subscription;
-      const headers = signedMentionHeaders(id, subscription.id, unseal(sealed, subscription.id), body, new Date(),
-        previous && (rotateUntil ?? 0) > Date.now() ? unseal(previous, subscription.id) : undefined);
-      ({ status } = await postMentionWebhook(url, body, headers));
-    } catch {
-      status = 0;
-    }
-    if (status === 410) {
-      await advance(null);
-      return;
-    }
-    const success = status >= 200 && status < 300;
-    const retryable = status === 0 || status === 408 || status === 425 || status === 429 || status >= 500;
-    const failures = subscription.retry + 1;
-    const retry = !success && retryable && failures < 6;
-    await advance({
-      ...subscription, sequence: retry ? subscription.sequence : message.sequence, retry: retry ? failures : 0,
-      notBefore: Date.now() + (retry ? 1500 * 2 ** failures : 0),
-    });
   } finally {
     await redis.eval(RELEASE, 1, lease, leaseId);
   }

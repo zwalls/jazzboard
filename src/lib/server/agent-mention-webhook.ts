@@ -6,6 +6,7 @@ import ipaddr from "ipaddr.js";
 import { Webhook } from "standardwebhooks";
 
 const RESPONSE_LIMIT = 4096;
+export const MENTION_WEBHOOK_TIMEOUT_MS = 6_000;
 
 export function trustedMentionCallback(value: string, origin: string): URL | null {
   try {
@@ -33,7 +34,7 @@ export function signedMentionHeaders(id: string, subscriptionId: string, secret:
 export async function postMentionWebhook(
   url: URL, body: string, headers: Record<string, string>, requestSignal?: AbortSignal,
 ): Promise<{ status: number; response: string }> {
-  const signal = AbortSignal.any([AbortSignal.timeout(6000), ...(requestSignal ? [requestSignal] : [])]);
+  const signal = AbortSignal.any([AbortSignal.timeout(MENTION_WEBHOOK_TIMEOUT_MS), ...(requestSignal ? [requestSignal] : [])]);
   const addresses = await lookup(url.hostname, { all: true, family: 4 });
   signal.throwIfAborted();
   if (!addresses.length || addresses.some(({ address }) => ipaddr.parse(address).range() !== "unicast")) {
