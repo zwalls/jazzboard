@@ -404,9 +404,7 @@ export function JazzboardRoom({ roomId, remoteMcpEnabled = false, agentMentionsE
     };
   }, [acceptAgentDraft, participantId, refreshAgentDrafts, roomId, webMcpRole]);
 
-  useEffect(() => {
-    webMcpToolActivityTracker.activate();
-    const canRenderPng = canvasRuntimeRef.current?.capabilities.renderPng === true;
+  const createWebMcpContext = useCallback(() => {
     const context: JazzboardWebMcpContext = {
       getRoom: () => roomStateRef.current,
       getSelection: () => selectionRef.current,
@@ -451,18 +449,6 @@ export function JazzboardRoom({ roomId, remoteMcpEnabled = false, agentMentionsE
         artifact,
         signal,
       ),
-      ...(canRenderPng ? {
-        renderCanvasPreview: (request, signal) =>
-          renderCanvasPreview(
-            { getCanvasRuntime: () => canvasRuntimeRef.current, getRoom: () => roomStateRef.current },
-            request,
-            signal,
-          ),
-        saveCanvasPng: async (artifact, filename, signal) => {
-          if (signal.aborted) throw new DOMException("The PNG export was cancelled.", "AbortError");
-          downloadBlobFile(artifact.blob, filename);
-        },
-      } : {}),
       acceptRoom: controller.acceptRoom,
       acceptAgentDraft: controller.acceptAgentDraft,
       removeAgentDraft: controller.removeAgentDraft,
@@ -490,20 +476,11 @@ export function JazzboardRoom({ roomId, remoteMcpEnabled = false, agentMentionsE
       setDeclinedSpotlight: updateDeclinedSpotlight,
       leaveRoomView,
     };
-    const binding = webMcpRoomId && webMcpRole && participantId
-      ? { roomId: webMcpRoomId, participantId, role: webMcpRole, context }
-      : null;
-    void webMcpRegistrar.update(binding).catch(() => undefined);
-    return () => {
-      webMcpRegistrar.dispose();
-      webMcpToolActivityTracker.dispose();
-    };
+    return Object.freeze(context);
   }, [
     controller.acceptRoom,
     controller.acceptAgentDraft,
     controller.removeAgentDraft,
-    canvasRuntime?.capabilities.renderPng,
-    canvasRuntime?.rendererId,
     leaveRoomView,
     participantId,
     presentGuidedWalkthrough,
@@ -513,9 +490,55 @@ export function JazzboardRoom({ roomId, remoteMcpEnabled = false, agentMentionsE
     updateDeclinedSpotlight,
     updateFollowTarget,
     webMcpToolActivityTracker,
+    webMcpRoomId,
+  ]);
+  const createWebMcpRendererCallbacks = useCallback(() => Object.freeze<Required<
+    Pick<JazzboardWebMcpContext, "renderCanvasPreview" | "saveCanvasPng">
+  >>({
+    renderCanvasPreview: (request, signal) => renderCanvasPreview(
+      { getCanvasRuntime: () => canvasRuntimeRef.current, getRoom: () => roomStateRef.current },
+      request,
+      signal,
+    ),
+    saveCanvasPng: async (artifact, filename, signal) => {
+      if (signal.aborted) throw new DOMException("The PNG export was cancelled.", "AbortError");
+      downloadBlobFile(artifact.blob, filename);
+    },
+  }), []);
+
+  const webMcpContextRef = useRef<{
+    factory: typeof createWebMcpContext;
+    context: JazzboardWebMcpContext;
+  } | null>(null);
+  const webMcpRendererCallbacksRef = useRef<ReturnType<typeof createWebMcpRendererCallbacks> | null>(null);
+
+  useEffect(() => () => webMcpRegistrar.dispose(), [webMcpRegistrar]);
+
+  useEffect(() => {
+    webMcpToolActivityTracker.activate();
+    if (webMcpContextRef.current?.factory !== createWebMcpContext) {
+      webMcpContextRef.current = { factory: createWebMcpContext, context: createWebMcpContext() };
+    }
+    const binding = webMcpRoomId && webMcpRole && participantId
+      ? { roomId: webMcpRoomId, participantId, role: webMcpRole, context: webMcpContextRef.current.context }
+      : null;
+    const callbacks = webMcpRendererCallbacksRef.current ??= createWebMcpRendererCallbacks();
+    void webMcpRegistrar.update(binding, {
+      runtime: canvasRuntime,
+      callbacks,
+    }).catch(() => undefined);
+    return () => webMcpToolActivityTracker.dispose();
+  }, [
+    canvasRuntime,
+    canvasRuntime?.capabilities.renderPng,
+    canvasRuntime?.rendererId,
+    createWebMcpContext,
+    createWebMcpRendererCallbacks,
+    participantId,
     webMcpRegistrar,
     webMcpRole,
     webMcpRoomId,
+    webMcpToolActivityTracker,
   ]);
 
   useEffect(() => {

@@ -629,3 +629,168 @@ describe("JazzboardWebMcpRegistrar", () => {
     expect(modelContext.tools.size).toBe(0);
   });
 });
+
+describe("first same-scope PNG capability publication", () => {
+  function setup() {
+    const model = new FakeModelContext();
+    const parent = binding("room-1", "participant", {
+      renderCanvasPreview: undefined,
+      saveCanvasPng: undefined,
+    });
+    Object.freeze(parent.context);
+    const callbacks = Object.freeze({
+      renderCanvasPreview: async () => { throw new Error("not invoked by catalog tests"); },
+      saveCanvasPng: async () => undefined,
+    });
+    const runtime = () => ({
+      rendererId: "jazzboard-semantic-v1",
+      capabilities: { renderPng: true },
+    }) as CanvasRuntime;
+    const absent = { runtime: null, callbacks };
+    const attached = { runtime: runtime(), callbacks };
+    const dependencies = participantDependencies();
+    const dispose = vi.fn();
+    const deps = { ...dependencies, canvasPreviewTransport: { ...dependencies.canvasPreviewTransport, dispose } };
+    let enabled = true;
+    const create = (target: FakeModelContext) => new JazzboardWebMcpRegistrar(
+      deps,
+      () => enabled ? target as unknown as WebMCP.ModelContext : undefined,
+    );
+    return {
+      model, create, registrar: create(model), parent, callbacks, absent, attached, runtime, dispose,
+      disable: () => { enabled = false; },
+    };
+  }
+
+  it("keeps the exact live base handlers and adds only two role-scoped tools", async () => {
+    const f = setup();
+    const initial = await f.registrar.update(f.parent, f.absent);
+    expect(initial.registeredToolNames).toHaveLength(59);
+    const entries = [...f.model.tools];
+    const signal = f.model.registrationSignals[0];
+
+    const appended = await f.registrar.update(f.parent, f.attached);
+    expect(appended.registeredToolNames).toEqual(JAZZBOARD_ROOM_PARTICIPANT_WEBMCP_TOOL_NAMES);
+    expect(f.model.registerTool).toHaveBeenCalledTimes(61);
+    expect([...f.model.tools.keys()].slice(-2)).toEqual(["export_canvas_png", "render_canvas_preview"]);
+    expect(entries.every(([name, tool]) => f.model.tools.get(name) === tool)).toBe(true);
+    expect(new Set(f.model.registrationSignals)).toEqual(new Set([signal]));
+    expect(signal.aborted).toBe(false);
+    expect(f.dispose).toHaveBeenCalledTimes(2);
+
+    const full = new FakeModelContext();
+    await f.create(full).update({ ...f.parent, context: { ...f.parent.context, ...f.callbacks } });
+    const metadata = (tool: WebMCP.ModelContextTool) =>
+      Object.fromEntries(Object.entries(tool).filter(([key]) => key !== "execute"));
+    for (const [name, tool] of f.model.tools) {
+      expect(metadata(tool)).toEqual(metadata(full.tools.get(name)!));
+    }
+    await expect(entries[0][1].execute({}, { signal: new AbortController().signal })).resolves
+      .toMatchObject({ ok: true, tool: "get_canvas_capabilities" });
+    f.registrar.dispose();
+    expect(f.model.tools.size).toBe(0);
+    expect(signal.aborted).toBe(true);
+  });
+
+  it("appends while base registration is settling and returns both exact catalogs", async () => {
+    const f = setup();
+    const install = f.model.registerTool.getMockImplementation()!;
+    let settle!: () => void;
+    const basePending = new Promise<void>((done) => { settle = done; });
+    f.model.registerTool.mockImplementationOnce((tool, options) =>
+      install(tool, options).then(() => basePending));
+    const loading = f.registrar.update(f.parent, f.absent);
+    const read = f.model.tools.get("read_room_state");
+    const appending = f.registrar.update(f.parent, f.attached);
+    expect(f.model.registerTool).toHaveBeenCalledTimes(61);
+    expect(f.model.tools.get("read_room_state")).toBe(read);
+    settle();
+    await expect(loading).resolves.toMatchObject({ registeredToolNames: expect.arrayContaining(["read_room_state"]) });
+    await expect(appending).resolves.toMatchObject({ registeredToolNames: JAZZBOARD_ROOM_PARTICIPANT_WEBMCP_TOOL_NAMES });
+  });
+
+  it("retires all partial registrations on an append rejection", async () => {
+    const f = setup();
+    await f.registrar.update(f.parent, f.absent);
+    const install = f.model.registerTool.getMockImplementation()!;
+    f.model.registerTool.mockImplementationOnce(async (tool, options) => {
+      await install(tool, options);
+      throw new Error("synthetic append refusal");
+    });
+    await expect(f.registrar.update(f.parent, f.attached)).rejects.toThrow("synthetic append refusal");
+    expect(f.model.tools.size).toBe(0);
+    expect(f.model.registrationSignals.every((signal) => signal.aborted)).toBe(true);
+  });
+
+  it("retires pending additions on supersession without forgetting the newer role", async () => {
+    const f = setup();
+    await f.registrar.update(f.parent, f.absent);
+    const install = f.model.registerTool.getMockImplementation()!;
+    let settle!: () => void;
+    const rendererPending = new Promise<void>((done) => { settle = done; });
+    f.model.registerTool.mockImplementationOnce((tool, options) =>
+      install(tool, options).then(() => rendererPending));
+    const append = f.registrar.update(f.parent, f.attached);
+    const old = f.model.registrationSignals[0];
+    const next = await f.registrar.update({ ...f.parent, role: "spectator" }, f.attached);
+    expect(old.aborted).toBe(true);
+    expect(next.registeredToolNames).toEqual(JAZZBOARD_ROOM_SPECTATOR_WEBMCP_TOOL_NAMES);
+    const newerRead = f.model.tools.get("read_room_state");
+    settle();
+    await expect(append).resolves.toMatchObject({ registeredToolNames: [] });
+    expect(f.model.tools.get("read_room_state")).toBe(newerRead);
+    expect(f.model.tools.has("create_shape")).toBe(false);
+  });
+
+  it("does not append across room, participant, role, or live callback replacement", async () => {
+    for (const mutate of [
+      (b: JazzboardWebMcpBinding) => ({ ...b, roomId: "another-room" }),
+      (b: JazzboardWebMcpBinding) => ({ ...b, participantId: "another-participant" }),
+      (b: JazzboardWebMcpBinding) => ({ ...b, role: "spectator" as const }),
+      (b: JazzboardWebMcpBinding) => ({
+        ...b,
+        context: Object.freeze({ ...b.context, getSelection: () => ["a-current-selection"] }),
+      }),
+    ]) {
+      const f = setup();
+      await f.registrar.update(f.parent, f.absent);
+      const old = f.model.registrationSignals[0];
+      const priorRead = f.model.tools.get("read_room_state");
+      await f.registrar.update(mutate(f.parent), f.attached);
+      expect(old.aborted).toBe(true);
+      expect(f.model.tools.get("read_room_state")).not.toBe(priorRead);
+    }
+  });
+
+  it("fully rebinds on renderer replacement/withdrawal and does not append on a later reappearance", async () => {
+    const f = setup();
+    await f.registrar.update(f.parent, f.absent);
+    await f.registrar.update(f.parent, f.attached);
+    let priorRead = f.model.tools.get("read_room_state");
+    let signal = f.model.registrationSignals[0];
+    for (const runtime of [f.runtime(), null, f.runtime()]) {
+      await f.registrar.update(f.parent, { runtime, callbacks: f.callbacks });
+      expect(signal.aborted).toBe(true);
+      expect(f.model.tools.get("read_room_state")).not.toBe(priorRead);
+      expect(f.model.tools.has("render_canvas_preview")).toBe(!!runtime);
+      signal = f.model.registrationSignals.at(-1)!;
+      priorRead = f.model.tools.get("read_room_state");
+    }
+  });
+
+  it("uses a full retirement if authorization vanishes or native feature is unavailable", async () => {
+    const f = setup();
+    await f.registrar.update(f.parent, f.absent);
+    const old = f.model.registrationSignals[0];
+    await f.registrar.update(null, f.attached);
+    expect(old.aborted).toBe(true);
+    expect(f.model.tools.size).toBe(0);
+    await f.registrar.update(f.parent, f.absent);
+    const recent = f.model.registrationSignals.at(-1)!;
+    f.disable();
+    await expect(f.registrar.update(f.parent, f.attached))
+      .resolves.toMatchObject({ supported: false, registeredToolNames: [] });
+    expect(recent.aborted).toBe(true);
+    expect(f.model.tools.size).toBe(0);
+  });
+});
